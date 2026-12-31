@@ -489,7 +489,7 @@ Gọi qua `POST /api/method/ecentric_tiktok.<module>.<hàm>`. Mọi endpoint ki�
 | `audiences.api` | `ai_define_segment`, `ai_analyze_audience`, `smart_match_campaign`, `get_ai_status`, `test_ai_provider_connection` | AI cho nhóm KOC | Theo vai trò + hạn mức |
 | `audiences.api` | `koc_plan_access/start/status/more/recount/add_audience/segment_detail/save` | AI gợi ý KOC | Quyền tạo `KOC Segment` |
 | `tiktok.status_api` | `api_rate_status` | Giãn cách đang áp dụng + số lần 429 hôm nay | Đọc `KOC Settings` |
-| `affiliate.tap_sync` | `programmes`, `programme_rates`, `programme_products`, `product_performance`, `sync_campaign`, `generate_links`, `last_run` | Chương trình, mức hoa hồng, sản phẩm và link TAP | Quản lý tài khoản TAP |
+| `affiliate.tap_sync` | `programmes`, `programme_rates`, `programme_products`, `product_performance`, `sample_products`, `sample_requests`, `sync_campaign`, `generate_links`, `last_run` | Chương trình, mức hoa hồng, sản phẩm và link TAP | Quản lý tài khoản TAP |
 | `tiktok.seller_oauth` | `start_seller_connect`, `seller_status`, `start_partner_connect`, `partner_status`, `disconnect_partner` | Uỷ quyền shop và tài khoản TAP | Brand / quản lý |
 | `omisell.api` | `start_connect`, `get_status`, `save_shops`, `sync_now`, `disconnect` | Kết nối Omisell của brand | Brand của mình |
 | `bridge` | `call` (`engine`, `endpoint`, `args`) | Gọi hàm mới trong engine CRM mà không cần bản app mới | Từng hàm tự kiểm quyền |

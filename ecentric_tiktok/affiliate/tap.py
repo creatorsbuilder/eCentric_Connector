@@ -10,6 +10,7 @@ CATEGORY_ASSETS_PATH = "/authorization/202405/category_assets"
 CAMPAIGNS_PATH = "/affiliate_partner/202405/campaigns"
 PRODUCTS_PATH = "/affiliate_partner/202405/campaigns/{campaign_id}/products"
 PERFORMANCE_PATH = "/affiliate_partner/202508/campaigns/{campaign_id}/products/{product_id}/performance"
+PRODUCTS_PERFORMANCE_PATH = "/affiliate_partner/202501/campaigns/{campaign_id}/products/performance"
 LINK_PATH = "/affiliate_partner/202405/campaigns/{campaign_id}/products/{product_id}/promotion_link/generate"
 ORDERS_PATH = "/affiliate_partner/202603/orders/search"
 CAP_ORDERS_PATH = "/affiliate_partner/202603/cap_order/search"  # orders of creators managed as an MCN (CAP)
@@ -190,14 +191,49 @@ def product_pages(client, cipher, campaign_id, page_token="", pages=5):
     return rows, (read[-1].get("next_page_token") or "") if read else ""
 
 
-def product_performance(client, campaign_id, product_id, max_pages=40):
+def _creator_pages(client, cipher, campaign_id, product_id, max_pages):
+    """The spec does not list the cipher for the performance reads; TikTok refuses them without it (code 36009025)."""
+    path = PERFORMANCE_PATH.format(campaign_id=_id(campaign_id), product_id=_id(product_id))
+    pages = _pages(client, "GET", path, {"category_asset_cipher": cipher, "page_size": PAGE_SIZE}, max_pages=max_pages)
+    return pages, [r for page in pages for r in page.get("promotion_creators") or []]
+
+
+def requested_products(client, cipher, campaign_id, max_pages=20):
+    """(products of a programme that creators asked a sample of, truncated). The number counts every request so far, not the
+    waiting ones: it says which products are worth a sample_requests call."""
+    pages = _pages(client, "GET", PRODUCTS_PERFORMANCE_PATH.format(campaign_id=_id(campaign_id)),
+                   {"category_asset_cipher": cipher, "page_size": PAGE_SIZE}, max_pages=max_pages)
+    out = []
+    for r in (r for page in pages for r in page.get("campaign_product_statistics") or []):
+        detail = r.get("campaign_product_detail") or {}
+        asked = r.get("sample_requested_creator_num") or (detail.get("indicator_data") or {}).get("sample_requested_creator_num")
+        if int(asked or 0) > 0 and detail.get("product_id"):
+            out.append({"product_id": str(detail["product_id"]), "name": detail.get("product_name"), "requested": int(asked)})
+    return out, bool(pages and pages[-1].get("next_page_token"))
+
+
+def sample_requests(client, cipher, campaign_id, product_id, max_pages=20):
+    """Creators whose sample request for one product waits for an answer. TikTok gives no request date and no deadline, and lets
+    a partner approve only in Partner Center."""
+    pages, rows = _creator_pages(client, cipher, campaign_id, product_id, max_pages)
+    states, waiting = {}, []
+    for r in rows:
+        state = str(r.get("free_sample_status") or "").upper() or "UNKNOWN"
+        states[state] = states.get(state, 0) + 1
+        who = r.get("creator") or {}
+        if state == "PENDING" and who.get("user_name"):
+            waiting.append({"handle": str(who["user_name"]).strip().lstrip("@").lower(), "name": who.get("nick_name"),
+                            "followers": int(who.get("follower_num") or 0), "commission_pct": _rate(r.get("commission"))})
+    return {"product_id": str(product_id), "waiting": waiting, "sample_status": states,
+            "truncated": bool(pages and pages[-1].get("next_page_token"))}
+
+
+def product_performance(client, cipher, campaign_id, product_id, max_pages=40):
     """Totals since the programme started, over the creators who added one product: samples, videos, LIVE rooms.
 
     TikTok takes no dates here. `truncated`: more creators than max_pages, so the totals are too low.
     """
-    path = PERFORMANCE_PATH.format(campaign_id=_id(campaign_id), product_id=_id(product_id))
-    pages = _pages(client, "GET", path, {"page_size": PAGE_SIZE}, max_pages=max_pages)
-    rows = [r for page in pages for r in page.get("promotion_creators") or []]
+    pages, rows = _creator_pages(client, cipher, campaign_id, product_id, max_pages)
     states = {}
     for r in rows:
         state = str(r.get("free_sample_status") or "").upper() or "UNKNOWN"
