@@ -271,7 +271,7 @@ class ProductTests(unittest.TestCase):
         first, again = self.pull(site)
         row = next(r for r in site.rows.values() if r["tiktok_product_id"] == PID)
         self.assertEqual((row["tap_shop_name"], row["tap_category"], row["tap_category_id"], row["tap_stock"]),
-                         ("Friso Store Vietnam", "Baby formula", "12222", 89))
+                         ("Demo Store Vietnam", "Baby formula", "12222", 89))
         self.assertEqual((again["updated"], again["unchanged"]), (0, first["inserted"]))
 
     def test_the_rate_tiktok_reports_is_kept_beside_the_rate_of_the_link(self):
@@ -338,7 +338,7 @@ class CatalogStore(Store):
 
 
 class CatalogTests(unittest.TestCase):
-    SHOP = {"name": "7495", "shop_name": "Friso Store Vietnam", "organization": "Friso"}
+    SHOP = {"name": "7495", "shop_name": "Demo Store Vietnam", "organization": "Demo"}
 
     def run_all(self, store, programmes, fail=()):
         def products(c, cipher, programme):
@@ -350,10 +350,10 @@ class CatalogTests(unittest.TestCase):
             return T.sync_programmes(None, "CIPH", store, "2027-01-02 04:50:00")
 
     def test_new_products_get_their_shop_and_client_once(self):
-        store = CatalogStore({"Friso Store Vietnam": self.SHOP})
+        store = CatalogStore({"Demo Store Vietnam": self.SHOP})
         out = self.run_all(store, [(CID, "ONGOING")])
         row = store.rows[T.CATALOG_DT][PID]
-        self.assertEqual((row["tiktok_shop"], row["organization"], row["data_source"]), ("7495", "Friso", "TikTok API"))
+        self.assertEqual((row["tiktok_shop"], row["organization"], row["data_source"]), ("7495", "Demo", "TikTok API"))
         self.assertEqual(out["catalog"], len(store.rows[T.CATALOG_DT]))
         row["organization"] = "Changed by hand"
         self.assertEqual(self.run_all(store, [(CID, "ONGOING")])["catalog"], 0)
@@ -362,21 +362,21 @@ class CatalogTests(unittest.TestCase):
     def test_an_unknown_shop_is_reported_not_guessed(self):
         out = self.run_all(CatalogStore({}), [(CID, "ONGOING")])
         self.assertEqual(out["catalog"], 0)
-        self.assertIn("Friso Store Vietnam", out["unknown_shops"])
+        self.assertIn("Demo Store Vietnam", out["unknown_shops"])
 
     def test_one_read_per_programme_and_one_failure_stops_nothing(self):
-        store = CatalogStore({"Friso Store Vietnam": self.SHOP})
+        store = CatalogStore({"Demo Store Vietnam": self.SHOP})
         store.linked = {CID: ["KCP-1"], "55": ["KCP-5"]}
         out = self.run_all(store, [("55", "ONGOING"), ("66", "CLOSED"), (CID, "ONGOING")], fail=("55",))
         self.assertEqual((list(out["errors"]), store.rollbacks, out["programmes"]), (["55"], 1, 2))
         self.assertGreater(out["campaigns"]["KCP-1"]["inserted"], 0)
 
     def test_shop_names_match_without_case_and_only_when_unique(self):
-        shops = [Row(name="1", shop_name="Friso  Store", organization="F"), Row(name="2", shop_name="Twin", organization="A"),
+        shops = [Row(name="1", shop_name="Demo  Store", organization="F"), Row(name="2", shop_name="Twin", organization="A"),
                  Row(name="3", shop_name="twin", organization="B"), Row(name="4", shop_name=None, organization="C")]
         with mock.patch.object(T, "frappe", types.SimpleNamespace(get_all=lambda *a, **k: shops)):
             store = T.TapStore()
-            self.assertEqual(store.shop("friso store")["name"], "1")
+            self.assertEqual(store.shop("demo store")["name"], "1")
             self.assertEqual((store.shop("Twin"), store.shop(""), store.shop(None), store.shop("Other")), (None,) * 4)
 
 
