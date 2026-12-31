@@ -33,12 +33,13 @@ SAMPLE_STATUS_MAP = {
     "UNFULFILL_CANCELLED": "Overdue",
     "OVERDUE_CANCELLED": "Overdue",
 }  # every other *_CANCELLED / OPS_FAILED / DEL_OPEN_COLLAB -> Canceled
+INELIGIBLE = "Ineligible"
 SETTLE_MAP = {
     "UNKNOWN": "Unpaid",
     "AWAITINGPAYMENT": "Unpaid",
     "TOSETTLE": "Ordered",
     "SETTLED": "Settled",
-    "INELIGIBLE": "Refunded Cancelled",
+    "INELIGIBLE": INELIGIBLE,
 }
 CONTENT_TYPES = ("SHOP", "VIDEO", "LIVE", "PRE_LIVE", "PROMOTION_PAGE", "LINKSHARE")
 OPTIONAL_FIELDS = {ORDER_DT: ("content_type", "content_id", "creator_username", "tap_campaign_id")}
@@ -125,7 +126,7 @@ def map_order(order, tz=DEFAULT_TZ):
         qty = int(sku.get("quantity") or 0)
         status = settle_status(sku)
         settled = status == "Settled"
-        void = status == "Refunded Cancelled"  # no commission on returned/cancelled SKUs
+        void = status in ("Refunded Cancelled", INELIGIBLE)  # no commission on these SKUs
         currency = ((sku.get("price") or {}).get("currency")
                     or (sku.get("estimated_commission_base") or {}).get("currency") or "VND")
         rows.append({
@@ -295,6 +296,10 @@ class FrappeStore:
         """Drop fields the DocType does not have yet (until their schema is applied)."""
         meta = frappe.get_meta(doctype)
         optional = OPTIONAL_FIELDS.get(doctype, ())
+        if values.get("settle_status") == INELIGIBLE:
+            field = meta.get_field("settle_status")
+            if INELIGIBLE not in str(field and field.options or "").split("\n"):  # the CRM schema comes later
+                values = dict(values, settle_status="Refunded Cancelled")
         return {k: v for k, v in values.items() if k not in optional or meta.has_field(k)}
 
     def insert(self, doctype, values):

@@ -30,7 +30,7 @@ CATALOG_DT = "KOC Product"  # where an order finds its shop, and the shop its cl
 SHOP_DT = "TikTok Shop"
 DONE_STATUSES = ("Closed",)
 SETTLE_MAP = {"CUSTOMER UNPAID": "Unpaid", "PENDING": "Ordered", "FROZEN": "Ordered", "SETTLED": "Settled",
-              "INELIGIBLE": "Refunded Cancelled"}
+              "INELIGIBLE": sync.INELIGIBLE}  # no commission: delivered or cancelled, TikTok does not say which
 WINDOW = dt.timedelta(hours=6)
 OVERLAP = dt.timedelta(hours=2)
 LOOKBACK = dt.timedelta(days=60)
@@ -47,6 +47,7 @@ NEW_KEY = "ecentric_tiktok_tap_orders_synced_to"
 RESCAN_KEY = "ecentric_tiktok_tap_orders_rescanned_to"  # the older days
 RECENT_KEY = "ecentric_tiktok_tap_orders_recent_rescanned_to"
 PROBE_KEY = "ecentric_tiktok_mcn_probe"
+INELIGIBLE_PROBE_KEY = "ecentric_tiktok_ineligible_probe"
 LAST_RUN_KEY = "ecentric_tiktok_tap_last_run"
 LOCK_KEY = "ecentric_tiktok:tap_sync"
 PERFORMANCE_KEY = "ecentric_tiktok_tap_performance"  # "1" = read samples, videos and LIVEs every night
@@ -169,6 +170,31 @@ def mcn_day(client, day, tz=sync.DEFAULT_TZ):
     rows, truncated = tap.read_cap_orders(client, tap.cap_cipher(client), start.timestamp(),
                                           (start + dt.timedelta(days=1)).timestamp(), MAX_PAGES)
     return dict(tap.summarize_cap_orders(rows), day=day, truncated=truncated)
+
+
+def ineligible_day(client, cipher, day, tz=sync.DEFAULT_TZ):
+    """INELIGIBLE TAP orders of one local day, grouped by which commission fields TikTok filled: {"base,rate": [order ids]}.
+
+    To find out whether a field tells a delivered order from a cancelled one. Reads only; no nick and no amount is kept.
+    """
+    start = dt.datetime.combine(dt.date.fromisoformat(day), dt.time(), ZoneInfo(tz))
+    pages = tap._pages(client, "POST", tap.ORDERS_PATH, {"category_asset_cipher": cipher, "page_size": tap.PAGE_SIZE},
+                       {"create_time_ge": int(start.timestamp()),
+                        "create_time_lt": int((start + dt.timedelta(days=1)).timestamp())}, max_pages=MAX_PAGES)
+    groups = {}
+    for page in pages:
+        for o in page.get("sku_orders") or []:
+            if str(o.get("settle_status") or "").upper() != "INELIGIBLE":
+                continue
+            filled = []
+            for k in sorted(o):
+                v = o[k].get("amount") if isinstance(o[k], dict) else o[k]
+                if ("commission" in k or "rate" in k or "return" in k) and str(v or "0").strip() not in ("0", "0.0", "0.00"):
+                    filled.append(f"{k}={v}" if "return" in k else k)
+            ids = groups.setdefault(",".join(filled) or "none", [])
+            if str(o.get("id")) not in ids:
+                ids.append(str(o.get("id")))
+    return {"day": day, "orders": sum(len(v) for v in groups.values()), "groups": groups}
 
 
 # ---------- products ----------
@@ -661,9 +687,7 @@ def run_mcn_probe(day):
     frappe.db.commit()
 
 
-@_post
-def probe_mcn_orders(day):
-    """Queue a read of one day of MCN orders; read the totals with mcn_probe. Writes no order."""
+def _queue_probe(day, key, method):
     from ecentric_tiktok.tiktok.seller_oauth import _partner_guard
     _partner_guard()
     try:
@@ -673,10 +697,16 @@ def probe_mcn_orders(day):
     if _mock():
         frappe.throw(frappe._("Turn off mock mode to use the TAP account."))
     _connected()
-    frappe.db.set_default(PROBE_KEY, json.dumps({"day": day, "status": "queued"}))
-    path = f"{__name__}.run_mcn_probe"
+    frappe.db.set_default(key, json.dumps({"day": day, "status": "queued"}))
+    path = f"{__name__}.{method}"
     frappe.enqueue(path, queue="long", timeout=20 * 60, job_id=path, deduplicate=True, day=day)
     return {"day": day, "status": "queued"}
+
+
+@_post
+def probe_mcn_orders(day):
+    """Queue a read of one day of MCN orders; read the totals with mcn_probe. Writes no order."""
+    return _queue_probe(day, PROBE_KEY, "run_mcn_probe")
 
 
 @_get
@@ -684,6 +714,29 @@ def mcn_probe():
     from ecentric_tiktok.tiktok.seller_oauth import _partner_guard
     _partner_guard()
     return json.loads(frappe.db.get_default(PROBE_KEY) or "{}")
+
+
+def run_ineligible_probe(day):
+    try:
+        client, cipher = connection()
+        out = ineligible_day(client, cipher, day, _tz())
+    except (TapNotConnected, TikTokApiError, tap.PartnerTokenRequired) as exc:
+        out = {"day": day, "error": str(exc)}
+    frappe.db.set_default(INELIGIBLE_PROBE_KEY, json.dumps(out))
+    frappe.db.commit()
+
+
+@_post
+def probe_ineligible_orders(day):
+    """Queue a read of the INELIGIBLE TAP orders of one day; read the answer with ineligible_probe. Writes no order."""
+    return _queue_probe(day, INELIGIBLE_PROBE_KEY, "run_ineligible_probe")
+
+
+@_get
+def ineligible_probe():
+    from ecentric_tiktok.tiktok.seller_oauth import _partner_guard
+    _partner_guard()
+    return json.loads(frappe.db.get_default(INELIGIBLE_PROBE_KEY) or "{}")
 
 
 @_get

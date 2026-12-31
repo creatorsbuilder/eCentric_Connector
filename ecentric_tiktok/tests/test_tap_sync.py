@@ -110,9 +110,12 @@ class OrderTests(unittest.TestCase):
     def test_statuses(self):
         base = orders()[0]
         for raw_status, want in (("CUSTOMER UNPAID", "Unpaid"), ("PENDING", "Ordered"), ("FROZEN", "Ordered"),
-                                 ("INELIGIBLE", "Refunded Cancelled"), (None, "Unpaid")):
+                                 ("INELIGIBLE", "Ineligible"), (None, "Unpaid")):
             r = T.map_order(dict(base, settle_status=raw_status))
             self.assertEqual((r["settle_status"], r["settled_nmv_amount"]), (want, 0))
+        self.assertEqual(T.map_order(dict(base, settle_status="INELIGIBLE"))["returned_qty"], 0)  # not a return
+        r = T.map_order(dict(base, settle_status="INELIGIBLE", fully_returned=True))
+        self.assertEqual((r["settle_status"], r["returned_qty"]), ("Refunded Cancelled", 2))
         r = T.map_order(dict(base, fully_returned=True))
         self.assertEqual((r["settle_status"], r["returned_qty"]), ("Refunded Cancelled", 2))
 
@@ -167,6 +170,36 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(T.rescan_start(NOW - dt.timedelta(days=20), NOW), NOW - dt.timedelta(days=20))
         self.assertEqual(T.rescan_start(NOW - dt.timedelta(hours=20), NOW), oldest)
         self.assertEqual(T.rescan_start(NOW - dt.timedelta(hours=24, seconds=30), NOW), oldest)  # last night finished
+
+
+class IneligibleProbeTests(unittest.TestCase):
+    def test_old_crm_schema_keeps_the_old_status(self):
+        saved = sync.frappe
+        try:
+            for options, want in (("Unpaid\nSettled\nRefunded Cancelled", "Refunded Cancelled"),
+                                  ("Unpaid\nSettled\nIneligible\nRefunded Cancelled", "Ineligible")):
+                field = types.SimpleNamespace(options=options)
+                meta = types.SimpleNamespace(has_field=lambda f: True, get_field=lambda f, field=field: field)
+                sync.frappe = types.SimpleNamespace(get_meta=lambda d, meta=meta: meta)
+                got = sync.FrappeStore()._known(sync.ORDER_DT, {"settle_status": "Ineligible", "returned_qty": 0})
+                self.assertEqual(got, {"settle_status": want, "returned_qty": 0})
+        finally:
+            sync.frappe = saved
+
+    def test_groups_by_the_fields_tiktok_filled(self):
+        rows = [{"id": "1", "settle_status": "INELIGIBLE", "creator_username": "x", "estimated_commission_base": {"amount": "100"},
+                 "creator_standard_commission_rate": "1000", "fully_return": "No"},
+                {"id": "2", "settle_status": "INELIGIBLE", "estimated_commission_base": {"amount": "0"}, "fully_return": "No"},
+                {"id": "2", "settle_status": "INELIGIBLE", "estimated_commission_base": {"amount": "0"}, "fully_return": "No"},
+                {"id": "3", "settle_status": "SETTLED"}]
+        saved, tap._pages = tap._pages, lambda *a, **k: [{"sku_orders": rows}]
+        try:
+            out = T.ineligible_day(None, "C", "2026-12-10")
+        finally:
+            tap._pages = saved
+        self.assertEqual(out["orders"], 2)
+        self.assertEqual(out["groups"], {"creator_standard_commission_rate,estimated_commission_base,fully_return=No": ["1"],
+                                         "fully_return=No": ["2"]})
 
 
 class RescanTests(unittest.TestCase):
