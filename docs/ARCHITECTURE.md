@@ -554,7 +554,7 @@ Công tắc trong `KOC Settings`:
 | Lời mời TikTok trùng | Kiểm xung đột trước, sổ cái theo `tiktok_invite_key` |
 | Webhook giả / lặp | Kiểm chữ ký HMAC, giới hạn 256 KB, dedupe SET NX 7 ngày |
 | Lộ chi phí / PII cho Brand | Server Script của CRM chỉ trả các trường Brand được xem; app này không có màn nào cho Brand xem số tiền |
-| Nhân viên xem hoặc gửi cho khách không phụ trách | `access.py`: `KOC User` (không phải `KOC Manager`) chỉ thấy và sửa được khách có `KOC Brand Store.account_lead` là mình, cộng các chiến dịch của eCentric. Áp cho danh sách và từng bản ghi của 21 DocType. Tắt cho tới khi default `koc_staff_scope` là `1`. Code đọc bằng `get_all` hoặc SQL phải tự kiểm trước |
+| Nhân viên xem hoặc gửi cho khách không phụ trách | `access.py`: `KOC User` (không phải `KOC Manager`) chỉ thấy và sửa được khách có `KOC Brand Store.account_lead` là mình, cộng các chiến dịch của eCentric. Áp cho danh sách và từng bản ghi của 23 DocType. Tắt cho tới khi default `koc_staff_scope` là `1`. Code đọc bằng `get_all` hoặc SQL phải tự kiểm trước |
 | Lộ dữ liệu cho AI | Brief được làm sạch, không gửi định danh KOC; hạn mức chi theo ngày/người/site, có kill switch |
 | Truy vấn SQL động | `audiences.compiler` sinh điều kiện có tham số từ danh mục field cho phép |
 | Brand tự gửi tin | Endpoint đợt gửi yêu cầu quyền ghi `KOC Broadcast Campaign` (chỉ Ops) |

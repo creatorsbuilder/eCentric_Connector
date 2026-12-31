@@ -19,13 +19,14 @@ ROWS = {
                      {"name": "C-none", "organization": None, "run_for": "Client"}],
     "KOC Campaign Member": [{"name": "M-" + c, "campaign": c} for c in ("C-mine", "C-other", "C-ec")] + [{"name": "M-", "campaign": None}],
     "KOC Brand Proposal": [{"name": "P1", "organization": "Mine Co"}, {"name": "P2", "organization": "Other Co"}],
+    "KOC TAP Content": [{"name": "V1", "primary_organization": "Mine Co"}, {"name": "V2", "primary_organization": "Other Co"}, {"name": "V3", "primary_organization": None}],
     "TikTok Shop": [{"name": "T1", "organization": "Mine Brand"}, {"name": "T2", "organization": "Other Co"}],
     "KOC Product": [{"name": "1", "organization": "Mine Co", "tiktok_shop": None}, {"name": "2", "organization": "", "tiktok_shop": "T1"},
                     {"name": "3", "organization": None, "tiktok_shop": "T2"}, {"name": "4", "organization": None, "tiktok_shop": None}],
     "KOC Affiliate Order Item": [{"name": "O" + p, "tiktok_product_id": p} for p in ("1", "2", "3", "4", "9")] + [{"name": "O", "tiktok_product_id": None}],
 }
 SEEN = {"KOC Brand Store": ["S1"], "KOC Campaign": ["C-co", "C-ec", "C-mine", "C-none"], "KOC Campaign Member": ["M-", "M-C-ec", "M-C-mine"],
-        "KOC Brand Proposal": ["P1"], "KOC Affiliate Order Item": ["O1", "O2"]}
+        "KOC Brand Proposal": ["P1"], "KOC TAP Content": ["V1", "V3"], "KOC Affiliate Order Item": ["O1", "O2"]}
 
 
 class Doc(dict):

@@ -17,7 +17,8 @@ CAMPAIGN, STORE, PRODUCT, ORDER = "KOC Campaign", "KOC Brand Store", "KOC Produc
 BY_CAMPAIGN = ("KOC Campaign Member", "KOC Campaign Product", "KOC Broadcast Campaign", "KOC Message Job", "KOC Message Outbox",
                "KOC Content Submission", "KOC Tracked Video", "KOC Sample Request", "KOC Deal Offer", "KOC Live Session",
                "KOC Smart Link", "KOC Spark Ad Code", "KOC Link Pull", "KOC Daily Metric")
-BY_CLIENT = ("KOC Brand Proposal", "KOC Brand Approval Log", "KOC Brand Send Rule", "Omisell Connection")
+BY_CLIENT = {"KOC Brand Proposal": "organization", "KOC Brand Approval Log": "organization", "KOC Brand Send Rule": "organization",
+             "Omisell Connection": "organization", "KOC TAP Monthly Rollup": "organization", "KOC TAP Content": "primary_organization"}
 DOCTYPES = (CAMPAIGN, STORE, ORDER, *BY_CAMPAIGN, *BY_CLIENT)
 
 
@@ -47,7 +48,8 @@ def query(user=None, doctype=None):
         return (f"{table}.tiktok_product_id IN (SELECT sp.name FROM `tab{PRODUCT}` sp LEFT JOIN `tabTikTok Shop` ss ON ss.name = sp.tiktok_shop"
                 f" WHERE COALESCE(NULLIF(sp.organization, ''), ss.organization) IN {names})")
     if doctype in BY_CLIENT:
-        return f"(COALESCE({table}.organization, '') = '' OR {table}.organization IN {names})"
+        field = f"{table}.{BY_CLIENT[doctype]}"
+        return f"(COALESCE({field}, '') = '' OR {field} IN {names})"
     return f"(COALESCE({table}.campaign, '') = '' OR {table}.campaign IN (SELECT sc.name FROM `tab{CAMPAIGN}` sc WHERE {own}))"
 
 
@@ -66,7 +68,7 @@ def allowed(doc, ptype=None, user=None):
 
 def _fields(doctype):
     return {CAMPAIGN: ["run_for", "organization"], STORE: ["customer_organization", "brand_organization"],
-            ORDER: ["tiktok_product_id"]}.get(doctype) or (["organization"] if doctype in BY_CLIENT else ["campaign"])
+            ORDER: ["tiktok_product_id"]}.get(doctype) or [BY_CLIENT.get(doctype, "campaign")]
 
 
 def _mine(doctype, row, mine):
@@ -78,7 +80,7 @@ def _mine(doctype, row, mine):
         product = frappe.db.get_value(PRODUCT, row.get("tiktok_product_id") or "", ["organization", "tiktok_shop"], as_dict=True) or {}
         return (product.get("organization") or frappe.db.get_value("TikTok Shop", product.get("tiktok_shop") or "", "organization")) in mine
     if doctype in BY_CLIENT:
-        return not row.get("organization") or row.get("organization") in mine
+        return not row.get(BY_CLIENT[doctype]) or row.get(BY_CLIENT[doctype]) in mine
     if not row.get("campaign"):
         return True
     return _mine(CAMPAIGN, frappe.db.get_value(CAMPAIGN, row.get("campaign"), _fields(CAMPAIGN), as_dict=True) or {}, mine)
