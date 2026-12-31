@@ -1,3 +1,5 @@
+from ecentric_tiktok.access import DOCTYPES as _staff_scoped
+
 app_name = "ecentric_tiktok"
 app_title = "eCentric TikTok Connector"
 app_publisher = "eCentric"
@@ -21,9 +23,12 @@ doc_events = {
     },
 }
 
+# Staff see only the clients they are in charge of (access.py; off until its default is "1").
 permission_query_conditions = {
     "KOC Creator": "ecentric_tiktok.audiences.tasks.koc_creator_permission_query",
+    **{doctype: "ecentric_tiktok.access.query" for doctype in _staff_scoped},
 }
+has_permission = {doctype: "ecentric_tiktok.access.allowed" for doctype in _staff_scoped}
 
 scheduler_events = {
     "cron": {
