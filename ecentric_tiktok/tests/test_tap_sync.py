@@ -173,16 +173,27 @@ class OrderTests(unittest.TestCase):
 
 
 class IneligibleProbeTests(unittest.TestCase):
-    def test_old_crm_schema_keeps_the_old_status(self):
+    def test_old_crm_schema_keeps_the_old_values(self):
+        row = T.map_order(dict(orders()[0], settle_status="INELIGIBLE"))
+        store = Store()
+        store.has_ineligible = lambda: False
+        sync.upsert_order_rows([row], store, "x", realm="TAP")
+        got = store.get(sync.ORDER_DT, row["name"])
+        self.assertEqual((got["settle_status"], got["returned_qty"]), ("Refunded Cancelled", row["ordered_qty"]))
+        self.assertEqual(sync.upsert_order_rows([row], store, "x", realm="TAP")["unchanged"], 1)  # no save on each rescan
+        store.has_ineligible = lambda: True
+        self.assertEqual(sync.upsert_order_rows([row], store, "x", realm="TAP")["updated"], 1)
+        got = store.get(sync.ORDER_DT, row["name"])
+        self.assertEqual((got["settle_status"], got["returned_qty"]), ("Ineligible", 0))
+
+    def test_reads_the_option_from_the_schema(self):
         saved = sync.frappe
         try:
-            for options, want in (("Unpaid\nSettled\nRefunded Cancelled", "Refunded Cancelled"),
-                                  ("Unpaid\nSettled\nIneligible\nRefunded Cancelled", "Ineligible")):
-                field = types.SimpleNamespace(options=options)
-                meta = types.SimpleNamespace(has_field=lambda f: True, get_field=lambda f, field=field: field)
+            for options, want in (("Unpaid\nRefunded Cancelled", False), ("Unpaid\nIneligible\nRefunded Cancelled", True),
+                                  (None, False)):
+                meta = types.SimpleNamespace(get_field=lambda f, o=options: types.SimpleNamespace(options=o))
                 sync.frappe = types.SimpleNamespace(get_meta=lambda d, meta=meta: meta)
-                got = sync.FrappeStore()._known(sync.ORDER_DT, {"settle_status": "Ineligible", "returned_qty": 0})
-                self.assertEqual(got, {"settle_status": want, "returned_qty": 0})
+                self.assertEqual(sync.FrappeStore().has_ineligible(), want)
         finally:
             sync.frappe = saved
 
