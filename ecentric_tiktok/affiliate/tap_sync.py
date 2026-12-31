@@ -49,6 +49,8 @@ RECENT_KEY = "ecentric_tiktok_tap_orders_recent_rescanned_to"
 PROBE_KEY = "ecentric_tiktok_mcn_probe"
 LAST_RUN_KEY = "ecentric_tiktok_tap_last_run"
 LOCK_KEY = "ecentric_tiktok:tap_sync"
+MAX_SAMPLE_PRODUCTS = 20  # per call of sample_requests
+SAMPLE_BUDGET = 40  # seconds, well under the web request limit
 PERFORMANCE_KEY = "ecentric_tiktok_tap_performance"  # "1" = read samples, videos and LIVEs every night
 PERFORMANCE_RUN_KEY = "ecentric_tiktok_tap_performance_last_run"
 
@@ -260,7 +262,7 @@ def sync_programmes(client, cipher, store, now_str):
     return report
 
 
-def sync_performance(client, store, deadline, now_str, clock=time.monotonic):
+def sync_performance(client, cipher, store, deadline, now_str, clock=time.monotonic):
     """Samples sent, videos and LIVEs of the products with a link, oldest reading first."""
     stats = {"read": 0, "left": 0, "errors": 0}
     rows = store.performance_rows()
@@ -269,7 +271,7 @@ def sync_performance(client, store, deadline, now_str, clock=time.monotonic):
             stats["left"] = len(rows) - i
             break
         try:
-            got = tap.product_performance(client, r["programme"], r["tiktok_product_id"])
+            got = tap.product_performance(client, cipher, r["programme"], r["tiktok_product_id"])
         except (TikTokApiError, ValueError) as exc:
             stats["errors"] += 1
             stats["last_error"] = str(exc)
@@ -506,7 +508,7 @@ def run_rescan():
 def run_performance():
     """Samples, videos and LIVEs per product. Runs after the rescan: both hold the same lock."""
     def work(client, cipher, store, report):
-        report["performance"] = sync_performance(client, store, time.monotonic() + PERFORMANCE_BUDGET, _now_str())
+        report["performance"] = sync_performance(client, cipher, store, time.monotonic() + PERFORMANCE_BUDGET, _now_str())
     return _run(work, PERFORMANCE_RUN_KEY)
 
 
@@ -598,10 +600,49 @@ def programme_products(programme_id, page_token=""):
 def product_performance(programme_id, product_id):
     """Samples, videos and LIVEs of one product as TikTok reports them now, without names. Stores nothing: compare it with
     Partner Center before PERFORMANCE_KEY is turned on."""
-    client, _cipher = _manager_read(programme_id, product_id)
+    client, cipher = _manager_read(programme_id, product_id)
     try:
-        return tap.product_performance(client, programme_id, product_id)
+        return tap.product_performance(client, cipher, programme_id, product_id)
     except (TikTokApiError, tap.PartnerTokenRequired) as exc:
+        frappe.throw(str(exc))
+
+
+@_post
+def sample_products(programme_id):
+    """Products of one programme that creators asked a sample of, read live and stored nowhere."""
+    client, cipher = _manager_read(programme_id)
+    try:
+        rows, truncated = tap.requested_products(client, cipher, programme_id)
+    except (TikTokApiError, tap.PartnerTokenRequired) as exc:
+        frappe.throw(str(exc))
+    return {"products": rows, "truncated": truncated}
+
+
+def read_sample_requests(client, cipher, programme_id, ids, deadline, clock=time.monotonic):
+    """One product that TikTok refuses does not hide the others; what the time does not allow comes back in `left`."""
+    out = []
+    for i, pid in enumerate(ids):
+        if i and clock() >= deadline:
+            return {"products": out, "left": ids[i:]}
+        try:
+            out.append(tap.sample_requests(client, cipher, programme_id, pid))
+        except TikTokApiError as exc:
+            out.append({"product_id": pid, "waiting": [], "error": str(exc)})
+    return {"products": out, "left": []}
+
+
+@_post
+def sample_requests(programme_id, product_ids):
+    """Creators waiting for a sample of up to MAX_SAMPLE_PRODUCTS products, read live and stored nowhere. Approving stays in
+    Partner Center: TikTok has no partner call for it."""
+    ids = json.loads(product_ids) if isinstance(product_ids, str) else product_ids
+    ids = list(dict.fromkeys(str(i) for i in ids)) if isinstance(ids, list) else []
+    if not ids or len(ids) > MAX_SAMPLE_PRODUCTS:
+        frappe.throw(frappe._("Choose 1 to {0} products.").format(MAX_SAMPLE_PRODUCTS))
+    client, cipher = _manager_read(programme_id, *ids)
+    try:
+        return read_sample_requests(client, cipher, programme_id, ids, time.monotonic() + SAMPLE_BUDGET)
+    except tap.PartnerTokenRequired as exc:
         frappe.throw(str(exc))
 
 

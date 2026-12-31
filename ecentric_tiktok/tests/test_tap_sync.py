@@ -384,14 +384,14 @@ class PerformanceTests(unittest.TestCase):
     def page(self, creators, following=""):
         return {"promotion_creators": creators, "total_creator_count": 5, "next_page_token": following}
 
-    def read(self, pages, max_pages=40):
+    def read(self, pages, max_pages=40, what=None):
         calls = []
 
         class Client:
             def paginate(self, method, path, query=None, body=None, max_pages=50):
                 calls.append((method, path, query))
                 return iter(pages[:max_pages])
-        return tap.product_performance(Client(), CID, PID, max_pages), calls
+        return (what or tap.product_performance)(Client(), "CIPH", CID, *([PID] if what is not tap.requested_products else []), max_pages=max_pages), calls
 
     def test_samples_that_left_the_shop_videos_and_lives(self):
         states = ("SHIPPED", "CONTENT_PENDING", "COMPLETED", "PENDING", "AWAITING_SHIPMENT", "REJECT_CANCELLED", None)
@@ -401,25 +401,55 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual((got["sample_status"]["UNKNOWN"], got["total_creators"], got["truncated"]), (1, 5, False))
         self.assertNotIn("secret.nick", json.dumps(got))
         self.assertEqual(calls[0][0:2], ("GET", f"/affiliate_partner/202508/campaigns/{CID}/products/{PID}/performance"))
+        self.assertEqual(calls[0][2]["category_asset_cipher"], "CIPH")  # TikTok refuses the call without it (36009025)
+
+    def test_only_waiting_requests_with_a_nick_are_listed(self):
+        def row(state, nick="@Mai.An "):
+            return {"free_sample_status": state, "commission": "1500", "creator": {"user_name": nick, "nick_name": "Mai", "follower_num": 9}}
+        got, calls = self.read([self.page([row("PENDING"), row("SHIPPED", "b"), row("PENDING", ""), row(None)])], what=tap.sample_requests)
+        self.assertEqual(got["waiting"], [{"handle": "mai.an", "name": "Mai", "followers": 9, "commission_pct": 15.0}])
+        self.assertEqual((got["sample_status"], got["truncated"]), ({"PENDING": 2, "SHIPPED": 1, "UNKNOWN": 1}, False))
+        self.assertEqual(calls[0][2]["category_asset_cipher"], "CIPH")
+
+    def test_products_nobody_asked_a_sample_of_are_left_out(self):
+        def stat(pid, top, inner=None):
+            return {"sample_requested_creator_num": top, "campaign_product_detail": {
+                "product_id": pid, "product_name": "N" + pid, "indicator_data": {"sample_requested_creator_num": inner}}}
+        page = {"campaign_product_statistics": [stat("1", 3), stat("2", 0, "0"), stat("3", None, "2"), stat("4", None)], "next_page_token": "t"}
+        (rows, truncated), calls = self.read([page], what=tap.requested_products)
+        self.assertEqual(([(r["product_id"], r["requested"]) for r in rows], truncated), ([("1", 3), ("3", 2)], True))
+        self.assertEqual(calls[0][1:], (f"/affiliate_partner/202501/campaigns/{CID}/products/performance",
+                                        {"category_asset_cipher": "CIPH", "page_size": tap.PAGE_SIZE}))
+
+    def test_a_refused_product_does_not_hide_the_others_and_time_is_kept(self):
+        def one(c, cipher, programme, pid):
+            if pid == "2":
+                raise TikTokApiError(1, "x")
+            return {"product_id": pid, "waiting": []}
+        with mock.patch.object(T.tap, "sample_requests", one):
+            got = T.read_sample_requests(None, "CIPH", CID, ["1", "2", "3"], 10, lambda: 0)
+            self.assertEqual([(r["product_id"], bool(r.get("error"))) for r in got["products"]], [("1", False), ("2", True), ("3", False)])
+            late = T.read_sample_requests(None, "CIPH", CID, ["1", "2", "3"], 10, lambda: 11)
+            self.assertEqual((len(late["products"]), late["left"]), (1, ["2", "3"]))
 
     def test_a_cut_off_list_says_so_and_no_creator_is_zero(self):
         self.assertTrue(self.read([self.page([], "t"), self.page([])], max_pages=1)[0]["truncated"])
         self.assertEqual(self.read([self.page([])])[0]["samples_sent"], 0)
         with self.assertRaises(ValueError):
-            tap.product_performance(None, CID, "../x")
+            tap.product_performance(None, "CIPH", CID, "../x")
 
     def walk(self, answers, clock=lambda: 0):
         saved, rows = {}, [{"name": f"P{i}", "programme": CID, "tiktok_product_id": str(i)} for i in range(len(answers))]
         store = types.SimpleNamespace(performance_rows=lambda: rows, commit=lambda: None,
                                       save_performance=lambda name, got, now: saved.update({name: got["videos"]}))
 
-        def one(c, programme, product):
+        def one(c, cipher, programme, product):
             ans = answers[int(product)]
             if isinstance(ans, Exception):
                 raise ans
             return ans
         with mock.patch.object(T.tap, "product_performance", one):
-            return T.sync_performance(None, store, 10, "now", clock), saved
+            return T.sync_performance(None, "CIPH", store, 10, "now", clock), saved
 
     def test_nightly_walk_keeps_going_and_never_stores_half_a_list(self):
         good = {"truncated": False, "videos": 4}
