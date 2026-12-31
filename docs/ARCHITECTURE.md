@@ -89,7 +89,7 @@ Mỗi module có hàm pure + một `FrappeStore`/endpoint mỏng.
 | `messaging/` | Tin nhắn hành trình | `lifecycle.py`, `lifecycle_api.py`, `sla.py` (nhắc hạn đăng video) |
 | `koc_ops/` | Báo cáo | `region_aggregator.py` (doanh số theo tỉnh) |
 | `omisell/` | Kết nối Omisell | `connect.py`, `client.py`, `api.py` |
-| gốc | Chạy logic từ CRM | `bridge.py`, `kernel*.py`, `ai_client.py` |
+| gốc | Chạy logic từ CRM; phạm vi nhân viên | `bridge.py`, `kernel*.py`, `ai_client.py`; `access.py` |
 
 ### 2.1 TikTokClient
 
@@ -489,7 +489,7 @@ Gọi qua `POST /api/method/ecentric_tiktok.<module>.<hàm>`. Mọi endpoint ki�
 | `audiences.api` | `ai_define_segment`, `ai_analyze_audience`, `smart_match_campaign`, `get_ai_status`, `test_ai_provider_connection` | AI cho nhóm KOC | Theo vai trò + hạn mức |
 | `audiences.api` | `koc_plan_access/start/status/more/recount/add_audience/segment_detail/save` | AI gợi ý KOC | Quyền tạo `KOC Segment` |
 | `tiktok.status_api` | `api_rate_status` | Giãn cách đang áp dụng + số lần 429 hôm nay | Đọc `KOC Settings` |
-| `affiliate.tap_sync` | `programmes`, `programme_rates`, `sync_campaign`, `generate_links`, `last_run` | Chương trình, mức hoa hồng, sản phẩm và link TAP | Quản lý tài khoản TAP |
+| `affiliate.tap_sync` | `programmes`, `programme_rates`, `programme_products`, `product_performance`, `sync_campaign`, `generate_links`, `last_run` | Chương trình, mức hoa hồng, sản phẩm và link TAP | Quản lý tài khoản TAP |
 | `tiktok.seller_oauth` | `start_seller_connect`, `seller_status`, `start_partner_connect`, `partner_status`, `disconnect_partner` | Uỷ quyền shop và tài khoản TAP | Brand / quản lý |
 | `omisell.api` | `start_connect`, `get_status`, `save_shops`, `sync_now`, `disconnect` | Kết nối Omisell của brand | Brand của mình |
 | `bridge` | `call` (`engine`, `endpoint`, `args`) | Gọi hàm mới trong engine CRM mà không cần bản app mới | Từng hàm tự kiểm quyền |
@@ -509,7 +509,8 @@ Nguồn: `ecentric_tiktok/hooks.py`. Giờ theo múi giờ site.
 | `*/5 * * * *` | `messaging.lifecycle.emit_lifecycle_events` | Tin theo bước của KOC trong chiến dịch |
 | `30 3 * * *` | `affiliate.sync.poll_deep` | Quét lại 60 ngày |
 | `15,45 * * * *` | `affiliate.tap_sync.poll` | Đơn TAP mới (bỏ qua khi chưa nối TAP) |
-| `50 4 * * *` | `affiliate.tap_sync.rescan` | Sản phẩm TAP, quét lại đơn TAP: 14 ngày gần nhất, rồi ngày 15-60 bằng thời gian còn lại |
+| `50 4 * * *` | `affiliate.tap_sync.rescan` | Sản phẩm của mọi chương trình TAP đang mở (ghi vào chiến dịch gắn với chương trình, sản phẩm được chọn qua `tap_campaign_id`, và `KOC Product` khi tên shop khớp đúng một `TikTok Shop`), rồi quét lại đơn TAP: 14 ngày gần nhất, rồi ngày 15-60 bằng thời gian còn lại |
+| `45 5 * * *` | `affiliate.tap_sync.performance` | Mẫu đã gửi, video, LIVE theo sản phẩm có link. Tắt cho tới khi default `ecentric_tiktok_tap_performance` là `1`; trước đó so `product_performance` với Partner Center |
 | `0 4 * * *` | `audiences.tasks.refresh_segment_counts` | Đếm lại số KOC mỗi nhóm |
 | `0 4 * * *` | `koc_ops.region_aggregator.sync_creator_region_metrics` | Doanh số theo tỉnh |
 | `0 4 * * *` | `audiences.calibration.refresh_forecast_calibration` | Hiệu chỉnh dự báo theo lịch sử |
@@ -553,6 +554,7 @@ Công tắc trong `KOC Settings`:
 | Lời mời TikTok trùng | Kiểm xung đột trước, sổ cái theo `tiktok_invite_key` |
 | Webhook giả / lặp | Kiểm chữ ký HMAC, giới hạn 256 KB, dedupe SET NX 7 ngày |
 | Lộ chi phí / PII cho Brand | Server Script của CRM chỉ trả các trường Brand được xem; app này không có màn nào cho Brand xem số tiền |
+| Nhân viên xem hoặc gửi cho khách không phụ trách | `access.py`: `KOC User` (không phải `KOC Manager`) chỉ thấy và sửa được khách có `KOC Brand Store.account_lead` là mình, cộng các chiến dịch của eCentric. Áp cho danh sách và từng bản ghi của 23 DocType. Tắt cho tới khi default `koc_staff_scope` là `1`. Code đọc bằng `get_all` hoặc SQL phải tự kiểm trước |
 | Lộ dữ liệu cho AI | Brief được làm sạch, không gửi định danh KOC; hạn mức chi theo ngày/người/site, có kill switch |
 | Truy vấn SQL động | `audiences.compiler` sinh điều kiện có tham số từ danh mục field cho phép |
 | Brand tự gửi tin | Endpoint đợt gửi yêu cầu quyền ghi `KOC Broadcast Campaign` (chỉ Ops) |

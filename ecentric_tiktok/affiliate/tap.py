@@ -9,6 +9,7 @@ from ecentric_tiktok.tiktok.client import TikTokApiError
 CATEGORY_ASSETS_PATH = "/authorization/202405/category_assets"
 CAMPAIGNS_PATH = "/affiliate_partner/202405/campaigns"
 PRODUCTS_PATH = "/affiliate_partner/202405/campaigns/{campaign_id}/products"
+PERFORMANCE_PATH = "/affiliate_partner/202508/campaigns/{campaign_id}/products/{product_id}/performance"
 LINK_PATH = "/affiliate_partner/202405/campaigns/{campaign_id}/products/{product_id}/promotion_link/generate"
 ORDERS_PATH = "/affiliate_partner/202603/orders/search"
 CAP_ORDERS_PATH = "/affiliate_partner/202603/cap_order/search"  # orders of creators managed as an MCN (CAP)
@@ -23,6 +24,8 @@ ANY_STATUS = "UNSPECIFIED"  # TikTok refuses a campaign list without a status
 CAMPAIGN_TYPES = ("MY_CAMPAIGNS", "GS_SELLING_CAMPAIGNS", "SELLER_CAMPAIGNS", "EXCLUSIVE_TIKTOK_SHOP")
 REVIEW_STATUSES = ("PENDING", "APPROVED", "REJECTED", "PENDING_CLOSED", "CLOSED")
 PAGE_SIZE = 50  # TikTok allows 1-100
+# The parcel left the shop. The cancelled states do not say whether it did, so they are not counted.
+SAMPLE_SENT = ("SHIPPED", "CONTENT_PENDING", "COMPLETED", "OPERATOR_MANUAL_COMPLETED")
 MAX_ORDER_WINDOW = 90 * 86400  # TikTok serves at most 3 months per request
 
 
@@ -185,6 +188,25 @@ def product_pages(client, cipher, campaign_id, page_token="", pages=5):
     read = _pages(client, "GET", PRODUCTS_PATH.format(campaign_id=cid), query, max_pages=pages)
     rows = [normalize_product(p, cid) for page in read for p in page.get("products") or []]
     return rows, (read[-1].get("next_page_token") or "") if read else ""
+
+
+def product_performance(client, campaign_id, product_id, max_pages=40):
+    """Totals since the programme started, over the creators who added one product: samples, videos, LIVE rooms.
+
+    TikTok takes no dates here. `truncated`: more creators than max_pages, so the totals are too low.
+    """
+    path = PERFORMANCE_PATH.format(campaign_id=_id(campaign_id), product_id=_id(product_id))
+    pages = _pages(client, "GET", path, {"page_size": PAGE_SIZE}, max_pages=max_pages)
+    rows = [r for page in pages for r in page.get("promotion_creators") or []]
+    states = {}
+    for r in rows:
+        state = str(r.get("free_sample_status") or "").upper() or "UNKNOWN"
+        states[state] = states.get(state, 0) + 1
+    return {"creators": len(rows), "samples_sent": sum(states.get(s, 0) for s in SAMPLE_SENT),
+            "videos": sum(int(r.get("video_count") or 0) for r in rows),
+            "lives": sum(int(r.get("room_count") or 0) for r in rows),
+            "sample_status": states, "total_creators": int((pages[0] if pages else {}).get("total_creator_count") or 0),
+            "truncated": bool(pages and pages[-1].get("next_page_token"))}
 
 
 # ---------- TAP orders ----------

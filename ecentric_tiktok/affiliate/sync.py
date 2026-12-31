@@ -33,12 +33,13 @@ SAMPLE_STATUS_MAP = {
     "UNFULFILL_CANCELLED": "Overdue",
     "OVERDUE_CANCELLED": "Overdue",
 }  # every other *_CANCELLED / OPS_FAILED / DEL_OPEN_COLLAB -> Canceled
+INELIGIBLE = "Ineligible"
 SETTLE_MAP = {
     "UNKNOWN": "Unpaid",
     "AWAITINGPAYMENT": "Unpaid",
     "TOSETTLE": "Ordered",
     "SETTLED": "Settled",
-    "INELIGIBLE": "Refunded Cancelled",
+    "INELIGIBLE": INELIGIBLE,
 }
 CONTENT_TYPES = ("SHOP", "VIDEO", "LIVE", "PRE_LIVE", "PROMOTION_PAGE", "LINKSHARE")
 OPTIONAL_FIELDS = {ORDER_DT: ("content_type", "content_id", "creator_username", "tap_campaign_id")}
@@ -125,7 +126,7 @@ def map_order(order, tz=DEFAULT_TZ):
         qty = int(sku.get("quantity") or 0)
         status = settle_status(sku)
         settled = status == "Settled"
-        void = status == "Refunded Cancelled"  # no commission on returned/cancelled SKUs
+        void = status in ("Refunded Cancelled", INELIGIBLE)  # no commission on these SKUs
         currency = ((sku.get("price") or {}).get("currency")
                     or (sku.get("estimated_commission_base") or {}).get("currency") or "VND")
         rows.append({
@@ -181,6 +182,10 @@ def _changes(existing, values):
 
 def upsert_order_rows(rows, store, now_str, realm=REALM):
     stats = {"inserted": 0, "updated": 0, "unchanged": 0}
+    if any(r["settle_status"] == INELIGIBLE for r in rows) and not store.has_ineligible():
+        # Old values until the CRM has the option. Done before the comparison, or each rescan would save these rows again.
+        rows = [dict(r, settle_status="Refunded Cancelled", returned_qty=r["ordered_qty"])
+                if r["settle_status"] == INELIGIBLE else r for r in rows]
     for row in rows:
         links = store.resolve_order_links(row["_link"])
         existing = store.get(ORDER_DT, row["name"])
@@ -296,6 +301,11 @@ class FrappeStore:
         meta = frappe.get_meta(doctype)
         optional = OPTIONAL_FIELDS.get(doctype, ())
         return {k: v for k, v in values.items() if k not in optional or meta.has_field(k)}
+
+    def has_ineligible(self):
+        """Whether the CRM schema has the Ineligible status yet."""
+        field = frappe.get_meta(ORDER_DT).get_field("settle_status")
+        return INELIGIBLE in str(field and field.options or "").split("\n")
 
     def insert(self, doctype, values):
         values = self._known(doctype, values)
@@ -444,6 +454,9 @@ def poll_deep():
 # ---------- prototype: dry run on fixtures, no Frappe, no network ----------
 
 class MemoryStore:
+    def has_ineligible(self):
+        return True
+
     def __init__(self):
         self.rows = {ORDER_DT: {}, SAMPLE_DT: {}}
         self.writes = []
