@@ -633,17 +633,6 @@ def product_performance(programme_id, product_id):
         frappe.throw(str(exc))
 
 
-@_post
-def sample_products(programme_id):
-    """Products of one programme that creators asked a sample of, read live and stored nowhere."""
-    client, cipher = _manager_read(programme_id)
-    try:
-        rows, truncated = tap.requested_products(client, cipher, programme_id)
-    except (TikTokApiError, tap.PartnerTokenRequired) as exc:
-        frappe.throw(str(exc))
-    return {"products": rows, "truncated": truncated}
-
-
 def read_sample_requests(client, cipher, programme_id, ids, deadline, clock=time.monotonic):
     """One product that TikTok refuses does not hide the others; what the time does not allow comes back in `left`."""
     out = []
