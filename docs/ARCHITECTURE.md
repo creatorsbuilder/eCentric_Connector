@@ -489,7 +489,7 @@ Gọi qua `POST /api/method/ecentric_tiktok.<module>.<hàm>`. Mọi endpoint ki�
 | `audiences.api` | `ai_define_segment`, `ai_analyze_audience`, `smart_match_campaign`, `get_ai_status`, `test_ai_provider_connection` | AI cho nhóm KOC | Theo vai trò + hạn mức |
 | `audiences.api` | `koc_plan_access/start/status/more/recount/add_audience/segment_detail/save` | AI gợi ý KOC | Quyền tạo `KOC Segment` |
 | `tiktok.status_api` | `api_rate_status` | Giãn cách đang áp dụng + số lần 429 hôm nay | Đọc `KOC Settings` |
-| `affiliate.tap_sync` | `programmes`, `programme_rates`, `sync_campaign`, `generate_links`, `last_run` | Chương trình, mức hoa hồng, sản phẩm và link TAP | Quản lý tài khoản TAP |
+| `affiliate.tap_sync` | `programmes`, `programme_rates`, `programme_products`, `product_performance`, `sync_campaign`, `generate_links`, `last_run` | Chương trình, mức hoa hồng, sản phẩm và link TAP | Quản lý tài khoản TAP |
 | `tiktok.seller_oauth` | `start_seller_connect`, `seller_status`, `start_partner_connect`, `partner_status`, `disconnect_partner` | Uỷ quyền shop và tài khoản TAP | Brand / quản lý |
 | `omisell.api` | `start_connect`, `get_status`, `save_shops`, `sync_now`, `disconnect` | Kết nối Omisell của brand | Brand của mình |
 | `bridge` | `call` (`engine`, `endpoint`, `args`) | Gọi hàm mới trong engine CRM mà không cần bản app mới | Từng hàm tự kiểm quyền |
@@ -509,7 +509,8 @@ Nguồn: `ecentric_tiktok/hooks.py`. Giờ theo múi giờ site.
 | `*/5 * * * *` | `messaging.lifecycle.emit_lifecycle_events` | Tin theo bước của KOC trong chiến dịch |
 | `30 3 * * *` | `affiliate.sync.poll_deep` | Quét lại 60 ngày |
 | `15,45 * * * *` | `affiliate.tap_sync.poll` | Đơn TAP mới (bỏ qua khi chưa nối TAP) |
-| `50 4 * * *` | `affiliate.tap_sync.rescan` | Sản phẩm TAP, quét lại đơn TAP: 14 ngày gần nhất, rồi ngày 15-60 bằng thời gian còn lại |
+| `50 4 * * *` | `affiliate.tap_sync.rescan` | Sản phẩm của mọi chương trình TAP đang mở (ghi vào chiến dịch gắn với chương trình, sản phẩm được chọn qua `tap_campaign_id`, và `KOC Product` khi tên shop khớp đúng một `TikTok Shop`), rồi quét lại đơn TAP: 14 ngày gần nhất, rồi ngày 15-60 bằng thời gian còn lại |
+| `45 5 * * *` | `affiliate.tap_sync.performance` | Mẫu đã gửi, video, LIVE theo sản phẩm có link. Tắt cho tới khi default `ecentric_tiktok_tap_performance` là `1`; trước đó so `product_performance` với Partner Center |
 | `0 4 * * *` | `audiences.tasks.refresh_segment_counts` | Đếm lại số KOC mỗi nhóm |
 | `0 4 * * *` | `koc_ops.region_aggregator.sync_creator_region_metrics` | Doanh số theo tỉnh |
 | `0 4 * * *` | `audiences.calibration.refresh_forecast_calibration` | Hiệu chỉnh dự báo theo lịch sử |

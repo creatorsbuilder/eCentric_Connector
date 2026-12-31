@@ -25,6 +25,9 @@ REALM = "TAP"
 CAMPAIGN_DT = "KOC Campaign"
 PRODUCT_DT = "KOC Campaign Product"
 TAP_FIELD = "tiktok_tap_campaign_id"
+FROM_FIELD = "tap_campaign_id"  # on a product: the programme it was picked from, when that is not the campaign's own
+CATALOG_DT = "KOC Product"  # where an order finds its shop, and the shop its client
+SHOP_DT = "TikTok Shop"
 DONE_STATUSES = ("Closed",)
 SETTLE_MAP = {"CUSTOMER UNPAID": "Unpaid", "PENDING": "Ordered", "FROZEN": "Ordered", "SETTLED": "Settled",
               "INELIGIBLE": "Refunded Cancelled"}
@@ -36,6 +39,7 @@ MAX_PAGES = 200  # of 50 orders, per window
 POLL_BUDGET = 8 * 60
 RESCAN_BUDGET = 20 * 60
 RECENT_BUDGET = 15 * 60  # part of RESCAN_BUDGET: the older days always get the rest
+PERFORMANCE_BUDGET = 20 * 60
 GATEWAY_ROLE = "KOC Portal Gateway"
 MAX_LINKS = 20  # per request: one TikTok call each
 PRODUCT_PAGES = 100  # pages of one programme's products
@@ -45,6 +49,8 @@ RECENT_KEY = "ecentric_tiktok_tap_orders_recent_rescanned_to"
 PROBE_KEY = "ecentric_tiktok_mcn_probe"
 LAST_RUN_KEY = "ecentric_tiktok_tap_last_run"
 LOCK_KEY = "ecentric_tiktok:tap_sync"
+PERFORMANCE_KEY = "ecentric_tiktok_tap_performance"  # "1" = read samples, videos and LIVEs every night
+PERFORMANCE_RUN_KEY = "ecentric_tiktok_tap_performance_last_run"
 
 
 # ---------- pure mapping ----------
@@ -167,12 +173,23 @@ def mcn_day(client, day, tz=sync.DEFAULT_TZ):
 
 # ---------- products ----------
 
+def read_products(client, cipher, tap_campaign_id):
+    return tap.list_campaign_products(client, cipher, tap_campaign_id, review_status="APPROVED", max_pages=PRODUCT_PAGES)
+
+
 def sync_products(client, cipher, store, campaign, tap_campaign_id):
+    return store_products(store, campaign, tap_campaign_id, read_products(client, cipher, tap_campaign_id), own=True)
+
+
+def store_products(store, campaign, tap_campaign_id, listed, own):
+    """own=True: the campaign's own programme, every product becomes a row. False: only refresh the rows picked from it."""
     stats = {"inserted": 0, "updated": 0, "unchanged": 0, "withdrawn": 0}
-    have = store.products(campaign)
-    listed = tap.list_campaign_products(client, cipher, tap_campaign_id, review_status="APPROVED", max_pages=PRODUCT_PAGES)
+    rows, tap_campaign_id = store.products(campaign), str(tap_campaign_id)
+    have = {pid: r for pid, r in rows.items() if str(r.get(FROM_FIELD) or (tap_campaign_id if own else "")) == tap_campaign_id}
     for p in listed:
         row = have.get(p["product_id"])
+        if row is None and (not own or p["product_id"] in rows):  # the campaign has it from another programme
+            continue
         values = dict(product_values(p, row), **store.optional_product_fields(p))
         if row is None:
             store.insert(PRODUCT_DT, dict(values, campaign=campaign))
@@ -194,6 +211,79 @@ def sync_products(client, cipher, store, campaign, tap_campaign_id):
     return stats
 
 
+def store_catalog(store, listed, now_str):
+    """New products get a KOC Product with their shop, so tonight's orders already find their client. TikTok gives the shop
+    by name only: a name that no shop or several shops have is reported, never guessed. Known products are left as they are."""
+    known, added, unknown = store.catalog([p["product_id"] for p in listed]), 0, set()
+    for p in listed:
+        if p["product_id"] in known:
+            continue
+        known.add(p["product_id"])
+        shop = store.shop(p["shop_name"])
+        if not shop:
+            unknown.add(str(p["shop_name"] or "?")[:80])
+            continue
+        store.insert(CATALOG_DT, {"tiktok_product_id": p["product_id"], "product_name": (p["name"] or p["product_id"])[:140],
+                                  "tiktok_shop": shop["name"], "shop_name": shop["shop_name"],
+                                  "organization": shop["organization"], "data_source": "TikTok API", "source_updated_at": now_str})
+        added += 1
+    store.commit()
+    return added, unknown
+
+
+def sync_programmes(client, cipher, store, now_str):
+    """Every open programme of eCentric is read once and feeds three places: the campaign it belongs to, the products other
+    campaigns picked from it, and the product catalog."""
+    linked, picked = store.programme_campaigns(), store.picked_programmes()
+    report = {"campaigns": {}, "catalog": 0, "unknown_shops": [], "errors": {}}
+    open_ids = []
+    try:
+        open_ids = [c["campaign_id"] for c in tap.list_campaigns(client, cipher, campaign_type="MY_CAMPAIGNS")
+                    if c["status"] != "CLOSED"]
+    except TikTokApiError as exc:  # the linked ones are still read
+        report["errors"]["list"] = str(exc)
+    unknown = set()
+    for tap_id in dict.fromkeys(open_ids + list(linked) + list(picked)):
+        try:
+            listed = read_products(client, cipher, tap_id)
+            for name in linked.get(tap_id, []):
+                report["campaigns"][name] = store_products(store, name, tap_id, listed, own=True)
+            for name in picked.get(tap_id, []):
+                store_products(store, name, tap_id, listed, own=False)
+            added, missing = store_catalog(store, listed, now_str)
+            report["catalog"] += added
+            unknown |= missing
+        except (TikTokApiError, ValueError) as exc:  # one closed or foreign programme must not stop the others
+            store.rollback()
+            report["errors"][tap_id] = str(exc)
+    report.update(programmes=len(open_ids), unknown_shops=sorted(unknown)[:20], unknown_shop_count=len(unknown))
+    return report
+
+
+def sync_performance(client, store, deadline, now_str, clock=time.monotonic):
+    """Samples sent, videos and LIVEs of the products with a link, oldest reading first."""
+    stats = {"read": 0, "left": 0, "errors": 0}
+    rows = store.performance_rows()
+    for i, r in enumerate(rows):
+        if clock() >= deadline:
+            stats["left"] = len(rows) - i
+            break
+        try:
+            got = tap.product_performance(client, r["programme"], r["tiktok_product_id"])
+        except (TikTokApiError, ValueError) as exc:
+            stats["errors"] += 1
+            stats["last_error"] = str(exc)
+            if stats["errors"] >= 5 and not stats["read"]:  # nothing works: do not walk through all products
+                stats["left"] = len(rows) - i - 1
+                break
+            continue
+        if not got["truncated"]:  # half a list would make the numbers fall
+            store.save_performance(r["name"], got, now_str)
+        stats["read"] += 1
+        store.commit()
+    return stats
+
+
 # ---------- Frappe ----------
 
 class TapStore(sync.FrappeStore):
@@ -203,7 +293,7 @@ class TapStore(sync.FrappeStore):
                     "campaign", "creator", "content_type", "content_id", "creator_username", "tap_campaign_id")
 
     def __init__(self):
-        self._rows, self._links = {}, {}
+        self._rows, self._links, self._shops = {}, {}, None
 
     def prefetch(self, doctype, names):
         """One read per window instead of one per order."""
@@ -225,7 +315,7 @@ class TapStore(sync.FrappeStore):
         meta = frappe.get_meta(PRODUCT_DT)
         fields = ["name", "tiktok_product_id", "promotion_url", "min_price", "max_price", "total_commission_pct",
                   "creator_commission_pct", "partner_commission_pct"]
-        fields += [f for f in OPTIONAL_PRODUCT if meta.has_field(f)]
+        fields += [f for f in (*OPTIONAL_PRODUCT, FROM_FIELD) if meta.has_field(f)]
         return {r.tiktok_product_id: r for r in frappe.get_all(PRODUCT_DT, filters={"campaign": campaign}, fields=fields,
                                                               limit_page_length=0)}
 
@@ -233,6 +323,58 @@ class TapStore(sync.FrappeStore):
         meta = frappe.get_meta(PRODUCT_DT)
         out = {f: p[src] for f, src in OPTIONAL_PRODUCT.items() if p.get(src) not in (None, "") and meta.has_field(f)}
         return {f: v[:140] if f in ("tap_shop_name", "tap_category") else v for f, v in out.items()}  # Data fields
+
+    def programme_campaigns(self):
+        out = {}
+        for c in tap_campaigns():
+            out.setdefault(str(c[TAP_FIELD]), []).append(c.name)
+        return out
+
+    def picked_programmes(self):
+        """{programme: campaigns that are not closed and hold products picked from it}"""
+        if not frappe.get_meta(PRODUCT_DT).has_field(FROM_FIELD):
+            return {}
+        rows = frappe.get_all(PRODUCT_DT, filters={FROM_FIELD: ["is", "set"]}, fields=["campaign", FROM_FIELD],
+                              distinct=True, limit_page_length=0)
+        live = set(frappe.get_all(CAMPAIGN_DT, filters={"status": ["not in", DONE_STATUSES]}, pluck="name", limit_page_length=0))
+        out = {}
+        for r in rows:
+            if r.campaign in live:
+                out.setdefault(str(r[FROM_FIELD]), []).append(r.campaign)
+        return out
+
+    def catalog(self, ids):
+        return {n for i in range(0, len(ids), 500) for n in frappe.get_all(
+            CATALOG_DT, filters={"name": ["in", ids[i:i + 500]]}, pluck="name", limit_page_length=0)}
+
+    def shop(self, name):
+        """The one TikTok Shop with this name, or None."""
+        if self._shops is None:
+            self._shops = {}
+            for s in frappe.get_all(SHOP_DT, fields=["name", "shop_name", "organization"], limit_page_length=0):
+                self._shops.setdefault(shop_key(s.shop_name), []).append(s)
+        found = self._shops.get(shop_key(name)) or []
+        return found[0] if len(found) == 1 and shop_key(name) else None
+
+    def performance_rows(self):
+        meta = frappe.get_meta(PRODUCT_DT)
+        if not meta.has_field("tap_performance_at"):
+            return []
+        camps = {c.name: str(c.get(TAP_FIELD) or "") for c in frappe.get_all(
+            CAMPAIGN_DT, filters={"status": ["not in", DONE_STATUSES]}, fields=["name", TAP_FIELD], limit_page_length=0)}
+        rows = frappe.get_all(PRODUCT_DT, filters={"promotion_url": ["is", "set"]},
+                              fields=["name", "campaign", "tiktok_product_id", "tap_performance_at"]
+                              + ([FROM_FIELD] if meta.has_field(FROM_FIELD) else []), limit_page_length=0)
+        rows = [dict(r, programme=str(r.get(FROM_FIELD) or camps.get(r.campaign) or "")) for r in rows if r.campaign in camps]
+        return sorted((r for r in rows if r["programme"]), key=lambda r: str(r["tap_performance_at"] or ""))
+
+    def save_performance(self, name, got, now_str):
+        frappe.db.set_value(PRODUCT_DT, name, {
+            "tap_creators": got["creators"], "tap_samples_sent": got["samples_sent"], "tap_videos": got["videos"],
+            "tap_lives": got["lives"], "tap_performance_at": now_str}, update_modified=False)
+
+    def rollback(self):
+        frappe.db.rollback()
 
     def get_cursor(self, key):
         raw = frappe.db.get_default(key)
@@ -251,6 +393,10 @@ OPTIONAL_PRODUCT = {"open_commission_pct": "open_collab_commission_pct", "tiktok
                     "image_url": "image_url",
                     "tiktok_sample_stock": "sample_quota", "tap_shop_name": "shop_name", "tap_category": "category",
                     "tap_category_id": "category_id", "tap_stock": "inventory"}
+
+
+def shop_key(name):
+    return " ".join(str(name or "").split()).casefold()
 
 
 class TapNotConnected(Exception):
@@ -280,7 +426,7 @@ def tap_campaigns():
                           fields=["name", TAP_FIELD], limit_page_length=0)
 
 
-def _run(work):
+def _run(work, key=LAST_RUN_KEY):
     if not frappe:
         return {"skipped": "no frappe context"}
     if _mock():
@@ -301,7 +447,7 @@ def _run(work):
     finally:
         lock.release()
     report.update(finished_at=dt.datetime.now(dt.timezone.utc).isoformat(), ok="error" not in report)
-    frappe.db.set_default(LAST_RUN_KEY, json.dumps(report, default=str)[:2000])
+    frappe.db.set_default(key, json.dumps(report, default=str)[:4000])
     frappe.db.commit()
     return report
 
@@ -329,6 +475,16 @@ def rescan():
     _enqueue("run_rescan")
 
 
+def performance():
+    """Every night, only while the default PERFORMANCE_KEY is "1"."""
+    if frappe.db.get_default(PERFORMANCE_KEY) == "1":
+        _enqueue("run_performance")
+
+
+def _now_str():
+    return dt.datetime.now(ZoneInfo(_tz())).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def run_poll():
     """New TAP orders."""
     def work(client, cipher, store, report):
@@ -339,18 +495,19 @@ def run_poll():
 
 
 def run_rescan():
-    """Products of linked programmes, then settlements and returns of the last 60 days."""
+    """Products of every open programme, then settlements and returns of the last 60 days."""
     def work(client, cipher, store, report):
-        report["products"] = {}
-        for c in tap_campaigns():
-            try:
-                report["products"][c.name] = sync_products(client, cipher, store, c.name, c[TAP_FIELD])
-            except (TikTokApiError, ValueError) as exc:  # one closed or foreign programme must not stop the others
-                frappe.db.rollback()
-                report["products"][c.name] = {"error": str(exc)}
+        report["products"] = sync_programmes(client, cipher, store, _now_str())
         now = dt.datetime.now(dt.timezone.utc)
         report["rescan"] = rescan_orders(client, cipher, store, now, _tz())
     return _run(work)
+
+
+def run_performance():
+    """Samples, videos and LIVEs per product. Runs after the rescan: both hold the same lock."""
+    def work(client, cipher, store, report):
+        report["performance"] = sync_performance(client, store, time.monotonic() + PERFORMANCE_BUDGET, _now_str())
+    return _run(work, PERFORMANCE_RUN_KEY)
 
 
 # ---------- Ops API ----------
@@ -363,17 +520,17 @@ def _get(fn):
     return frappe.whitelist(methods=["GET"])(fn) if frappe else fn
 
 
-def _campaign(name):
-    """The campaign's TAP programme id, for a manager who may edit that campaign."""
+def _campaign(name, required=True):
+    """The campaign's TAP programme id ("" without one), for a manager who may edit that campaign."""
     from ecentric_tiktok.tiktok.seller_oauth import _partner_guard
     _partner_guard()
     doc = frappe.get_doc(CAMPAIGN_DT, name)
     doc.check_permission("write")
-    if not doc.get(TAP_FIELD):
+    if required and not doc.get(TAP_FIELD):
         frappe.throw(frappe._("This campaign has no TAP programme."))
     if _mock():
         frappe.throw(frappe._("Turn off mock mode to use the TAP account."))
-    return str(doc.get(TAP_FIELD))
+    return str(doc.get(TAP_FIELD) or "")
 
 
 def _connected(allow_write=False):
@@ -416,6 +573,38 @@ def programme_rates(programme_id, page_token=""):
                           "price_max": p["highest_price"], "stock": p["inventory"]} for p in rows], "next": following}
 
 
+def _manager_read(*ids):
+    from ecentric_tiktok.tiktok.seller_oauth import _partner_guard
+    _partner_guard()
+    if _mock():
+        frappe.throw(frappe._("Turn off mock mode to use the TAP account."))
+    if not all(str(i or "").isdigit() for i in ids):
+        frappe.throw(frappe._("The programme ID must be a number."))
+    return _connected()
+
+
+@_post
+def programme_products(programme_id, page_token=""):
+    """Up to 250 approved products of one programme, read live and stored nowhere, to pick from. `next` is empty at the end."""
+    client, cipher = _manager_read(programme_id)
+    rows, following = tap.product_pages(client, cipher, programme_id, str(page_token or ""))
+    return {"products": [{"id": p["product_id"], "name": p["name"], "shop": p["shop_name"], "image": p["image_url"],
+                          "total_pct": p["total_commission_pct"], "open_pct": p["open_collab_commission_pct"],
+                          "price_min": p["lowest_price"], "price_max": p["highest_price"], "stock": p["inventory"],
+                          "samples": p["sample_quota"]} for p in rows], "next": following}
+
+
+@_post
+def product_performance(programme_id, product_id):
+    """Samples, videos and LIVEs of one product as TikTok reports them now, without names. Stores nothing: compare it with
+    Partner Center before PERFORMANCE_KEY is turned on."""
+    client, _cipher = _manager_read(programme_id, product_id)
+    try:
+        return tap.product_performance(client, programme_id, product_id)
+    except (TikTokApiError, tap.PartnerTokenRequired) as exc:
+        frappe.throw(str(exc))
+
+
 @_post
 def sync_campaign(campaign):
     """Pull the approved products of the campaign's programme now."""
@@ -431,7 +620,7 @@ def generate_links(campaign, products, creator_pct, replace=0):
     A product that already has a link is skipped unless replace=1: whether TikTok keeps the old link alive is unknown.
     A link already at this rate is never made again. TikTok answers with the link only, so the stored rate is the requested one.
     """
-    tap_id = _campaign(campaign)
+    tap_id = _campaign(campaign, required=False)
     names = json.loads(products) if isinstance(products, str) else list(products or [])
     if not names or len(names) > MAX_LINKS:
         frappe.throw(frappe._("Choose 1 to {0} products.").format(MAX_LINKS))
@@ -448,8 +637,11 @@ def generate_links(campaign, products, creator_pct, replace=0):
             res["status"] = "has_link"
             continue
         try:
+            programme = str(doc.get(FROM_FIELD) or "") or tap_id
+            if not programme:
+                raise ValueError("This product comes from no TAP programme.")
             rate, partner_pct = link_rates(doc.total_commission_pct, creator_pct)
-            url = tap.generate_link(client, cipher, tap_id, doc.tiktok_product_id, rate)
+            url = tap.generate_link(client, cipher, programme, doc.tiktok_product_id, rate)
         except (ValueError, TikTokApiError, tap.PartnerTokenRequired) as exc:
             res.update(status="error", error=str(exc))
             continue

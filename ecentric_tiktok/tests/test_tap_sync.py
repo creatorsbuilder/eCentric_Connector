@@ -291,6 +291,146 @@ class ProductTests(unittest.TestCase):
         self.assertNotIn("tap_stock", next(iter(site.rows.values())))
 
 
+class PickedTests(unittest.TestCase):
+    """Products that a campaign picked from a programme of another campaign, or of none."""
+
+    def setUp(self):
+        self.store = Store()
+        self.listed = tap.list_campaign_products(client({(PROD, None): (200, "products.json")})[0], "CIPH", CID)
+        self.rows = self.store.rows[T.PRODUCT_DT]
+        self.rows["PICK"] = {"name": "PICK", "campaign": "KCP-9", "tiktok_product_id": PID, "tap_campaign_id": CID, "max_price": 1.0}
+
+    def test_only_picked_rows_are_refreshed(self):
+        out = T.store_products(self.store, "KCP-9", CID, self.listed, own=False)
+        self.assertEqual((out["inserted"], out["updated"], len(self.rows)), (0, 1, 1))
+        self.assertEqual(self.rows["PICK"]["max_price"], 525000.0)
+
+    def test_the_own_programme_leaves_a_product_picked_elsewhere_alone(self):
+        self.rows["PICK"].update(tap_campaign_id="99", tap_shop_name="S", tap_stock=5)
+        out = T.store_products(self.store, "KCP-9", CID, self.listed, own=True)
+        self.assertEqual((out["inserted"], out["withdrawn"]), (len(self.listed) - 1, 0))
+        self.assertEqual((self.rows["PICK"]["max_price"], self.rows["PICK"]["tap_stock"]), (1.0, 5))
+
+
+class CatalogStore(Store):
+    def __init__(self, shops):
+        super().__init__()
+        self.rows[T.CATALOG_DT] = {}
+        self.shops, self.linked, self.picked, self.rollbacks = shops, {}, {}, 0
+
+    def insert(self, doctype, values):
+        super().insert(doctype, dict(values, name=values["tiktok_product_id"]) if doctype == T.CATALOG_DT else values)
+
+    def catalog(self, ids):
+        return set(ids) & set(self.rows[T.CATALOG_DT])
+
+    def shop(self, name):
+        return self.shops.get(name)
+
+    def programme_campaigns(self):
+        return self.linked
+
+    def picked_programmes(self):
+        return self.picked
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class CatalogTests(unittest.TestCase):
+    SHOP = {"name": "7495", "shop_name": "Friso Store Vietnam", "organization": "Friso"}
+
+    def run_all(self, store, programmes, fail=()):
+        def products(c, cipher, programme):
+            if programme in fail:
+                raise TikTokApiError(1, "closed")
+            return tap.list_campaign_products(client({(PROD, None): (200, "products.json")})[0], "CIPH", CID)
+        rows = [{"campaign_id": p, "status": st} for p, st in programmes]
+        with mock.patch.object(T.tap, "list_campaigns", lambda *a, **k: rows), mock.patch.object(T, "read_products", products):
+            return T.sync_programmes(None, "CIPH", store, "2027-01-02 04:50:00")
+
+    def test_new_products_get_their_shop_and_client_once(self):
+        store = CatalogStore({"Friso Store Vietnam": self.SHOP})
+        out = self.run_all(store, [(CID, "ONGOING")])
+        row = store.rows[T.CATALOG_DT][PID]
+        self.assertEqual((row["tiktok_shop"], row["organization"], row["data_source"]), ("7495", "Friso", "TikTok API"))
+        self.assertEqual(out["catalog"], len(store.rows[T.CATALOG_DT]))
+        row["organization"] = "Changed by hand"
+        self.assertEqual(self.run_all(store, [(CID, "ONGOING")])["catalog"], 0)
+        self.assertEqual(store.rows[T.CATALOG_DT][PID]["organization"], "Changed by hand")
+
+    def test_an_unknown_shop_is_reported_not_guessed(self):
+        out = self.run_all(CatalogStore({}), [(CID, "ONGOING")])
+        self.assertEqual(out["catalog"], 0)
+        self.assertIn("Friso Store Vietnam", out["unknown_shops"])
+
+    def test_one_read_per_programme_and_one_failure_stops_nothing(self):
+        store = CatalogStore({"Friso Store Vietnam": self.SHOP})
+        store.linked = {CID: ["KCP-1"], "55": ["KCP-5"]}
+        out = self.run_all(store, [("55", "ONGOING"), ("66", "CLOSED"), (CID, "ONGOING")], fail=("55",))
+        self.assertEqual((list(out["errors"]), store.rollbacks, out["programmes"]), (["55"], 1, 2))
+        self.assertGreater(out["campaigns"]["KCP-1"]["inserted"], 0)
+
+    def test_shop_names_match_without_case_and_only_when_unique(self):
+        shops = [Row(name="1", shop_name="Friso  Store", organization="F"), Row(name="2", shop_name="Twin", organization="A"),
+                 Row(name="3", shop_name="twin", organization="B"), Row(name="4", shop_name=None, organization="C")]
+        with mock.patch.object(T, "frappe", types.SimpleNamespace(get_all=lambda *a, **k: shops)):
+            store = T.TapStore()
+            self.assertEqual(store.shop("friso store")["name"], "1")
+            self.assertEqual((store.shop("Twin"), store.shop(""), store.shop(None), store.shop("Other")), (None,) * 4)
+
+
+class PerformanceTests(unittest.TestCase):
+    def page(self, creators, following=""):
+        return {"promotion_creators": creators, "total_creator_count": 5, "next_page_token": following}
+
+    def read(self, pages, max_pages=40):
+        calls = []
+
+        class Client:
+            def paginate(self, method, path, query=None, body=None, max_pages=50):
+                calls.append((method, path, query))
+                return iter(pages[:max_pages])
+        return tap.product_performance(Client(), CID, PID, max_pages), calls
+
+    def test_samples_that_left_the_shop_videos_and_lives(self):
+        states = ("SHIPPED", "CONTENT_PENDING", "COMPLETED", "PENDING", "AWAITING_SHIPMENT", "REJECT_CANCELLED", None)
+        rows = [{"free_sample_status": s, "video_count": 2, "room_count": 1, "creator": {"user_name": "secret.nick"}} for s in states]
+        got, calls = self.read([self.page(rows[:4], "t"), self.page(rows[4:])])
+        self.assertEqual((got["samples_sent"], got["videos"], got["lives"], got["creators"]), (3, 14, 7, 7))
+        self.assertEqual((got["sample_status"]["UNKNOWN"], got["total_creators"], got["truncated"]), (1, 5, False))
+        self.assertNotIn("secret.nick", json.dumps(got))
+        self.assertEqual(calls[0][0:2], ("GET", f"/affiliate_partner/202508/campaigns/{CID}/products/{PID}/performance"))
+
+    def test_a_cut_off_list_says_so_and_no_creator_is_zero(self):
+        self.assertTrue(self.read([self.page([], "t"), self.page([])], max_pages=1)[0]["truncated"])
+        self.assertEqual(self.read([self.page([])])[0]["samples_sent"], 0)
+        with self.assertRaises(ValueError):
+            tap.product_performance(None, CID, "../x")
+
+    def walk(self, answers, clock=lambda: 0):
+        saved, rows = {}, [{"name": f"P{i}", "programme": CID, "tiktok_product_id": str(i)} for i in range(len(answers))]
+        store = types.SimpleNamespace(performance_rows=lambda: rows, commit=lambda: None,
+                                      save_performance=lambda name, got, now: saved.update({name: got["videos"]}))
+
+        def one(c, programme, product):
+            ans = answers[int(product)]
+            if isinstance(ans, Exception):
+                raise ans
+            return ans
+        with mock.patch.object(T.tap, "product_performance", one):
+            return T.sync_performance(None, store, 10, "now", clock), saved
+
+    def test_nightly_walk_keeps_going_and_never_stores_half_a_list(self):
+        good = {"truncated": False, "videos": 4}
+        out, saved = self.walk([good, TikTokApiError(1, "x"), {"truncated": True, "videos": 1}, good])
+        self.assertEqual((out["read"], out["errors"], saved), (3, 1, {"P0": 4, "P3": 4}))
+        out, saved = self.walk([TikTokApiError(1, "x")] * 8)
+        self.assertEqual((out["errors"], out["left"], saved), (5, 3, {}))
+        times = iter([0, 11])
+        self.assertEqual(self.walk([good, good], lambda: next(times))[0]["left"], 1)
+
+
 class WithdrawnTests(unittest.TestCase):
     """A product the programme no longer lists gets stock 0; a failed, empty or cut-off list changes nothing."""
 
@@ -444,6 +584,9 @@ class LinkTests(unittest.TestCase):
             return Doc(**docs[name])
 
         class Doc(types.SimpleNamespace):
+            def get(self, field):
+                return getattr(self, field, None)
+
             def update(self, v):
                 docs[self.name].update(v)
 
@@ -460,10 +603,10 @@ class LinkTests(unittest.TestCase):
 
         fake = types.SimpleNamespace(
             _=lambda s: s, throw=lambda m, *a: (_ for _ in ()).throw(ValueError(m)),
-            get_all=lambda *a, **k: [types.SimpleNamespace(**r) for r in rows],
+            get_all=lambda *a, **k: [Row(r) for r in rows],
             get_doc=locked, db=types.SimpleNamespace(commit=lambda: None))
         saved = T.frappe, T._campaign, T._connected
-        T.frappe, T._campaign, T._connected = fake, lambda c: CID, lambda allow_write=False: (Client(), "CIPH")
+        T.frappe, T._campaign, T._connected = fake, lambda c, required=True: kw.pop("own", CID), lambda allow_write=False: (Client(), "CIPH")
         try:
             return T.generate_links("KCP-1", json.dumps([r["name"] for r in rows]), 8, **kw), docs, calls
         finally:
@@ -482,6 +625,12 @@ class LinkTests(unittest.TestCase):
         self.assertEqual((docs["P3"]["promotion_url"], docs["P5"]["promotion_url"]), ("https://old", ""))
         self.assertEqual(calls[0][1], {"creator_commission_rate": 800})
         self.assertEqual(len(calls), 3)
+
+    def test_a_picked_product_uses_its_own_programme(self):
+        out, _, calls = self.generate([self.row(1, tap_campaign_id="99"), self.row(2)], ["https://a", "https://b"])
+        self.assertEqual([o["status"] for o in out], ["created", "created"])
+        self.assertIn("/campaigns/99/products/1/", calls[0][0])
+        self.assertIn(f"/campaigns/{CID}/products/2/", calls[1][0])
 
     def test_replace_and_limit(self):
         out, docs, _ = self.generate([self.row(3, promotion_url="https://old")], ["https://new"], replace=1)
