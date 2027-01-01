@@ -4,12 +4,15 @@ Reads, plus one write (generate_link). Partner APIs need a partner token (a TAP 
 they never take `shop_cipher`. The TAP token is received by tiktok/seller_oauth.py (start_partner_connect):
 this module never exchanges or refreshes tokens. Pure functions: take a client, return plain dicts (no Frappe).
 """
+import re
+
 from ecentric_tiktok.tiktok.client import TikTokApiError
 
 CATEGORY_ASSETS_PATH = "/authorization/202405/category_assets"
 CAMPAIGNS_PATH = "/affiliate_partner/202405/campaigns"
 PRODUCTS_PATH = "/affiliate_partner/202405/campaigns/{campaign_id}/products"
 PERFORMANCE_PATH = "/affiliate_partner/202508/campaigns/{campaign_id}/products/{product_id}/performance"
+CONTENT_PATH = PERFORMANCE_PATH.replace("/performance", "/creator/{creator}/content/statistics")
 LINK_PATH = "/affiliate_partner/202405/campaigns/{campaign_id}/products/{product_id}/promotion_link/generate"
 ORDERS_PATH = "/affiliate_partner/202603/orders/search"
 CAP_ORDERS_PATH = "/affiliate_partner/202603/cap_order/search"  # orders of creators managed as an MCN (CAP)
@@ -245,6 +248,42 @@ def product_performance(client, cipher, campaign_id, product_id, max_pages=40, h
             "lives": sum(int(r.get("room_count") or 0) for r in rows),
             "sample_status": states, "total_creators": int((pages[0] if pages else {}).get("total_creator_count") or 0),
             "truncated": bool(pages and pages[-1].get("next_page_token"))}
+
+
+def showcase(client, cipher, campaign_id, product_id, handles, max_pages=40):
+    """Which of `handles` have one product in their showcase through the programme, with the ids that creator_videos needs.
+    `truncated`: TikTok had more creators, so a nick that is missing may still be there."""
+    pages, rows = _creator_pages(client, cipher, campaign_id, product_id, max_pages)
+    wanted, found = {_nick(h) for h in handles} - {""}, {}
+    for r in rows:
+        who = r.get("creator") or {}
+        if _nick(who.get("user_name")) in wanted:
+            found[_nick(who.get("user_name"))] = {
+                "videos": int(r.get("video_count") or 0), "lives": int(r.get("room_count") or 0),
+                "open_id": str(who.get("creator_open_id") or ""), "affiliate_product_id": str(r.get("affiliate_product_id") or "")}
+    return {"found": found, "truncated": bool(pages and pages[-1].get("next_page_token"))}
+
+
+VIDEO_URL = re.compile(r"^https://(?:www\.)?tiktok\.com/@([A-Za-z0-9._]+)/video/(\d{8,25})(?:[/?#]|$)")
+
+
+def creator_videos(client, cipher, campaign_id, product_id, open_id, affiliate_product_id):
+    """(videos, unread): the videos one creator made for one product as [{video_id, url}], and how many rows had no usable link."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,200}", str(open_id or "")):
+        raise ValueError("creator_open_id is missing or malformed")
+    path = CONTENT_PATH.format(campaign_id=_id(campaign_id), product_id=_id(product_id), creator=open_id)
+    data = _call(lambda: client.request("GET", path, {
+        "category_asset_cipher": cipher, "affiliate_product_id": _id(affiliate_product_id), "content_type": "VIDEO"}))
+    videos, unread = {}, 0
+    for r in data.get("creator_content_statistics") or []:
+        if str(r.get("content_type") or "VIDEO").upper() != "VIDEO":
+            continue
+        hit = VIDEO_URL.match(str(r.get("source_url") or "")) or VIDEO_URL.match(str(r.get("linked_tiktok_video") or ""))
+        if hit:
+            videos[hit[2]] = {"video_id": hit[2], "url": f"https://www.tiktok.com/@{hit[1]}/video/{hit[2]}"}
+        else:
+            unread += 1
+    return list(videos.values()), unread
 
 
 # ---------- TAP orders ----------

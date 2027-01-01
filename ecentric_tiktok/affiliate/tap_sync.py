@@ -55,6 +55,13 @@ MAX_HANDLES = 50  # nicks looked up per call of product_performance
 SAMPLE_BUDGET = 40  # seconds, well under the web request limit
 PERFORMANCE_KEY = "ecentric_tiktok_tap_performance"  # "1" = read samples, videos and LIVEs every night
 PERFORMANCE_RUN_KEY = "ecentric_tiktok_tap_performance_last_run"
+PULL_DT = "KOC Link Pull"
+VIDEO_DT = "KOC Tracked Video"
+SHOWCASE_KEY = "ecentric_tiktok_showcase"  # "1" = follow every hour what KOCs did with the links they took
+SHOWCASE_RUN_KEY = "ecentric_tiktok_showcase_last_run"
+SHOWCASE_BUDGET = 10 * 60
+# A KOC with a deal hands the videos in on the job page: there they count for the deal and its money.
+DEAL_STAGES = ("Agreed", "Sample Sent", "Sample Received", "Content Live", "Completed")
 
 
 # ---------- pure mapping ----------
@@ -313,6 +320,55 @@ def sync_performance(client, cipher, store, deadline, now_str, clock=time.monoto
     return stats
 
 
+def sync_showcase(client, cipher, store, deadline, now_str, clock=time.monotonic):
+    """Did the KOCs who took a link add the product to their showcase, and which videos did they post for it?
+
+    One read per product, the one that was read longest ago first. The video count of a pull is stored only after its videos
+    are, so a failed read is asked again the next time."""
+    stats = {"read": 0, "left": 0, "errors": 0, "in_showcase": 0, "new_videos": 0, "unread_videos": 0}
+    groups = {}
+    for p in store.showcase_pulls():
+        groups.setdefault((p["programme"], p["tiktok_product_id"]), []).append(p)
+
+    def failed(exc):
+        stats["errors"] += 1
+        stats["last_error"] = str(exc)
+
+    for i, ((programme, product), pulls) in enumerate(groups.items()):
+        if clock() >= deadline or (stats["errors"] >= 5 and not stats["read"]):  # no time, or nothing works
+            stats["left"] = len(groups) - i
+            break
+        try:
+            got = tap.showcase(client, cipher, programme, product, [h for p in pulls for h in p["handles"]])
+        except (TikTokApiError, ValueError) as exc:
+            failed(exc)
+            continue
+        stats["read"] += 1
+        for p in pulls:
+            hit = next((got["found"][h] for h in p["handles"] if h in got["found"]), None)
+            if not hit:
+                if not got["truncated"]:  # half a list does not say that the product is gone
+                    store.save_pull(p, {"in_showcase": 0, "tiktok_checked_at": now_str})
+                continue
+            stats["in_showcase"] += 1
+            values = {"in_showcase": 1, "tiktok_checked_at": now_str, "tiktok_lives": hit["lives"]}
+            if not p["showcase_seen_at"]:
+                values["showcase_seen_at"] = now_str
+            if hit["videos"] != int(p["tiktok_videos"] or 0):
+                try:
+                    videos, unread = tap.creator_videos(client, cipher, programme, product, hit["open_id"],
+                                                        hit["affiliate_product_id"]) if hit["videos"] else ([], 0)
+                    stats["new_videos"] += sum(store.add_video(p, v) for v in videos)
+                    stats["unread_videos"] += unread
+                    if len(videos) + unread >= hit["videos"]:  # TikTok can count a video before it lists it
+                        values["tiktok_videos"] = hit["videos"]
+                except (TikTokApiError, ValueError) as exc:
+                    failed(exc)
+            store.save_pull(p, values)
+        store.commit()
+    return stats
+
+
 # ---------- Frappe ----------
 
 class TapStore(sync.FrappeStore):
@@ -402,6 +458,56 @@ class TapStore(sync.FrappeStore):
             "tap_creators": got["creators"], "tap_samples_sent": got["samples_sent"], "tap_videos": got["videos"],
             "tap_lives": got["lives"], "tap_performance_at": now_str}, update_modified=False)
 
+    def showcase_pulls(self):
+        """Links KOCs took in campaigns that are not closed, the one read longest ago first. A merged profile keeps its links:
+        its nick and the nick of the profile in use are both looked for, and a video goes to the profile in use."""
+        if not frappe.get_meta(PULL_DT).has_field("tiktok_checked_at"):
+            return []
+        live = set(frappe.get_all(CAMPAIGN_DT, filters={"status": ["not in", DONE_STATUSES]}, pluck="name", limit_page_length=0))
+        rows = [r for r in frappe.get_all(
+            PULL_DT, filters={"tap_program_id": ["is", "set"]},
+            fields=["name", "creator", "campaign", "campaign_product", "tiktok_product_id", "tap_program_id", "showcase_seen_at",
+                    "tiktok_videos", "tiktok_checked_at"], limit_page_length=0)
+            if r.campaign in live and str(r.tap_program_id).isdigit() and str(r.tiktok_product_id or "").isdigit()]
+        known, ask = {}, {r.creator for r in rows}
+        for _ in range(4):  # merges in a row
+            ask = list(ask - set(known))
+            for i in range(0, len(ask), 500):
+                for c in frappe.get_all("KOC Creator", filters={"name": ["in", ask[i:i + 500]]},
+                                        fields=["name", "handle", "handle_norm", "merged_into_creator"], limit_page_length=0):
+                    known[c.name] = c
+            ask = {c.merged_into_creator for c in known.values() if c.merged_into_creator}
+        out = []
+        for r in rows:
+            chain = []
+            at = known.get(r.creator)
+            while at and at not in chain:
+                chain.append(at)
+                at = known.get(at.merged_into_creator)
+            handles = [h for h in dict.fromkeys(sync_nick(c.handle_norm or c.handle) for c in reversed(chain)) if h]
+            if handles:
+                out.append(dict(r, programme=str(r.tap_program_id), tiktok_product_id=str(r.tiktok_product_id), handles=handles,
+                                koc=chain[-1].name))
+        return sorted(out, key=lambda r: str(r.get("tiktok_checked_at") or ""))
+
+    def save_pull(self, pull, values):
+        frappe.db.set_value(PULL_DT, pull["name"], values, update_modified=False)
+
+    def add_video(self, pull, video):
+        """1 when the video is new. The same record as submit_video in koc_portal_jobs (CRM): the campaign row is not touched."""
+        if frappe.db.exists(VIDEO_DT, {"tiktok_content_id": video["video_id"]}):
+            return 0
+        member = frappe.db.get_value("KOC Campaign Member", {"campaign": pull["campaign"], "creator": pull["koc"]},
+                                     ["name", "stage"], as_dict=True) or {}
+        if member.get("stage") in DEAL_STAGES:
+            return 0
+        frappe.get_doc({
+            "doctype": VIDEO_DT, "campaign": pull["campaign"], "campaign_member": member.get("name"),
+            "campaign_product": pull["campaign_product"], "creator": pull["koc"], "creator_handle": pull["handles"][0],
+            "tiktok_content_id": video["video_id"], "public_url": video["url"], "ingestion_source": "TikTok API",
+            "poll_track": "Manual/Excel"}).insert(ignore_permissions=True, ignore_if_duplicate=True)
+        return 1
+
     def rollback(self):
         frappe.db.rollback()
 
@@ -422,6 +528,10 @@ OPTIONAL_PRODUCT = {"open_commission_pct": "open_collab_commission_pct", "tiktok
                     "image_url": "image_url",
                     "tiktok_sample_stock": "sample_quota", "tap_shop_name": "shop_name", "tap_category": "category",
                     "tap_category_id": "category_id", "tap_stock": "inventory"}
+
+
+def sync_nick(value):
+    return str(value or "").strip().lstrip("@").lower()
 
 
 def shop_key(name):
@@ -510,6 +620,12 @@ def performance():
         _enqueue("run_performance")
 
 
+def showcase():
+    """Every hour, only while the default SHOWCASE_KEY is "1"."""
+    if frappe.db.get_default(SHOWCASE_KEY) == "1":
+        _enqueue("run_showcase")
+
+
 def _now_str():
     return dt.datetime.now(ZoneInfo(_tz())).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -537,6 +653,13 @@ def run_performance():
     def work(client, cipher, store, report):
         report["performance"] = sync_performance(client, cipher, store, time.monotonic() + PERFORMANCE_BUDGET, _now_str())
     return _run(work, PERFORMANCE_RUN_KEY)
+
+
+def run_showcase():
+    """What KOCs did with the links they took: showcase, videos, LIVEs."""
+    def work(client, cipher, store, report):
+        report["showcase"] = sync_showcase(client, cipher, store, time.monotonic() + SHOWCASE_BUDGET, _now_str())
+    return _run(work, SHOWCASE_RUN_KEY)
 
 
 # ---------- Ops API ----------
@@ -636,6 +759,22 @@ def product_performance(programme_id, product_id, handles=""):
         return tap.product_performance(client, cipher, programme_id, product_id, handles=nicks)
     except (TikTokApiError, tap.PartnerTokenRequired) as exc:
         frappe.throw(str(exc))
+
+
+@_post
+def creator_videos(programme_id, product_id, handle):
+    """One nick and one product as TikTok reports them now: in the showcase or not, and the links of the videos. Stores nothing:
+    compare it with TikTok before SHOWCASE_KEY is turned on."""
+    client, cipher = _manager_read(programme_id, product_id)
+    try:
+        got = tap.showcase(client, cipher, programme_id, product_id, [handle])
+        hit = next(iter(got["found"].values()), None)
+        videos, unread = tap.creator_videos(client, cipher, programme_id, product_id, hit["open_id"],
+                                            hit["affiliate_product_id"]) if hit else ([], 0)
+    except (TikTokApiError, tap.PartnerTokenRequired, ValueError) as exc:
+        frappe.throw(str(exc))
+    return {"in_showcase": bool(hit), "video_count": hit["videos"] if hit else 0, "live_count": hit["lives"] if hit else 0,
+            "videos": videos, "unread": unread, "truncated": got["truncated"]}
 
 
 def read_sample_requests(client, cipher, programme_id, ids, deadline, clock=time.monotonic):
