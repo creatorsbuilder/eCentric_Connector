@@ -44,7 +44,7 @@ scheduler_events = {
         "15,45 * * * *": ["ecentric_tiktok.affiliate.tap_sync.poll"],
         "50 4 * * *": ["ecentric_tiktok.affiliate.tap_sync.rescan"],
         "0 0,1,2 * * *": ["ecentric_tiktok.affiliate.tap_sync.performance"],  # off until its default is "1"
-        "30 * * * *": ["ecentric_tiktok.affiliate.tap_sync.showcase"],  # off until its default is "1"
+        "30 6,7,8 * * *": ["ecentric_tiktok.affiliate.tap_sync.showcase"],  # off until its default is "1"
         # seller tokens eCentric received itself (per-brand connect): refresh when under 2 days are left
         "20 3 * * *": ["ecentric_tiktok.tiktok.seller_refresh.refresh_seller_tokens"],
         # Zalo OA token (~25 h): refresh every 6 h when zalo_app_id/secret + refresh token are in site config

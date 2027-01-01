@@ -10,6 +10,7 @@ The rescan reads the last 14 days every night, where settlements and returns hap
 """
 import datetime as dt
 import json
+import re
 import time
 from zoneinfo import ZoneInfo
 
@@ -57,10 +58,11 @@ PERFORMANCE_KEY = "ecentric_tiktok_tap_performance"  # "1" = read samples, video
 PERFORMANCE_RUN_KEY = "ecentric_tiktok_tap_performance_last_run"
 PULL_DT = "KOC Link Pull"
 VIDEO_DT = "KOC Tracked Video"
-SHOWCASE_KEY = "ecentric_tiktok_showcase"  # "1" = follow every hour what KOCs did with the links they took
+SHOWCASE_KEY = "ecentric_tiktok_showcase"  # "1" = follow every day what KOCs did with the links they took
 SHOWCASE_RUN_KEY = "ecentric_tiktok_showcase_last_run"
 SHOWCASE_BUDGET = 10 * 60
-# A KOC with a deal hands the videos in on the job page: there they count for the deal and its money.
+SHOWCASE_EVERY = 20 * 3600  # seconds: a link read this morning waits until tomorrow, one that failed is read at the next start
+# The videos of a KOC with a deal count for money: the CRM keeps them waiting (field deal_status) until Ops confirms.
 DEAL_STAGES = ("Agreed", "Sample Sent", "Sample Received", "Content Live", "Completed")
 
 
@@ -328,7 +330,8 @@ def sync_showcase(client, cipher, store, deadline, now_str, clock=time.monotonic
     are, so a failed read is asked again the next time."""
     stats = {"read": 0, "left": 0, "errors": 0, "in_showcase": 0, "new_videos": 0, "unread_videos": 0}
     groups = {}
-    for p in store.showcase_pulls():
+    every = store.showcase_pulls(now_str)
+    for p in every:
         groups.setdefault((p["programme"], p["tiktok_product_id"]), []).append(p)
 
     def failed(exc):
@@ -367,6 +370,9 @@ def sync_showcase(client, cipher, store, deadline, now_str, clock=time.monotonic
                     failed(exc)
             store.save_pull(p, values)
         store.commit()
+    # Second source: TikTok's list can show no video although one sold (seen once in January 2027).
+    stats["new_videos_from_orders"] = sum(store.add_video(p, v) for p, v in store.order_videos(every))
+    store.commit()
     return stats
 
 
@@ -461,17 +467,18 @@ class TapStore(sync.FrappeStore):
             "tap_creators": got["creators"], "tap_samples_sent": got["samples_sent"], "tap_videos": got["videos"],
             "tap_lives": got["lives"], "tap_performance_at": now_str}, update_modified=False)
 
-    def showcase_pulls(self):
-        """Links KOCs took in campaigns that are not closed, the one read longest ago first. A merged profile keeps its links:
+    def showcase_pulls(self, now_str):
+        """Links KOCs took in campaigns that are not closed and that were not read today, the one read longest ago first. A merged profile keeps its links:
         its nick and the nick of the profile in use are both looked for, and a video goes to the profile in use."""
         if not frappe.get_meta(PULL_DT).has_field("tiktok_checked_at"):
             return []
         live = set(frappe.get_all(CAMPAIGN_DT, filters={"status": ["not in", DONE_STATUSES]}, pluck="name", limit_page_length=0))
+        due = str(dt.datetime.fromisoformat(now_str) - dt.timedelta(seconds=SHOWCASE_EVERY))
         rows = [r for r in frappe.get_all(
             PULL_DT, filters={"tap_program_id": ["is", "set"]},
             fields=["name", "creator", "campaign", "campaign_product", "tiktok_product_id", "tap_program_id", "showcase_seen_at",
-                    "tiktok_videos", "tiktok_checked_at"], limit_page_length=0)
-            if r.campaign in live and str(r.tap_program_id).isdigit() and str(r.tiktok_product_id or "").isdigit()]
+                    "tiktok_videos", "tiktok_checked_at", "first_taken_at"], limit_page_length=0)
+            if r.campaign in live and str(r.tiktok_checked_at or "")[:19] <= due and str(r.tap_program_id).isdigit() and str(r.tiktok_product_id or "").isdigit()]
         known, ask = {}, {r.creator for r in rows}
         for _ in range(4):  # merges in a row
             ask = list(ask - set(known))
@@ -490,19 +497,38 @@ class TapStore(sync.FrappeStore):
             handles = [h for h in dict.fromkeys(sync_nick(c.handle_norm or c.handle) for c in reversed(chain)) if h]
             if handles:
                 out.append(dict(r, programme=str(r.tap_program_id), tiktok_product_id=str(r.tiktok_product_id), handles=handles,
-                                koc=chain[-1].name))
+                                koc=chain[-1].name, profiles=[c.name for c in chain]))
         return sorted(out, key=lambda r: str(r.get("tiktok_checked_at") or ""))
+
+    def order_videos(self, pulls):
+        """(pull, video) of each video that sold the product of a pull since its link was taken, as the TAP orders name it."""
+        if not pulls:
+            return []
+        by_key = {}
+        for p in pulls:
+            for who in p["profiles"]:
+                by_key.setdefault((who, p["tiktok_product_id"], p["programme"]), p)
+        out, creators = {}, sorted({k[0] for k in by_key})
+        for i in range(0, len(creators), 500):
+            for o in frappe.get_all(sync.ORDER_DT, filters={"creator": ["in", creators[i:i + 500]], "content_type": "VIDEO", "content_id": ["is", "set"]},
+                                    fields=["creator", "tiktok_product_id", "tap_campaign_id", "content_id", "order_created_at"], limit_page_length=0):
+                p = by_key.get((o.creator, str(o.tiktok_product_id or ""), str(o.tap_campaign_id or "")))
+                vid = str(o.content_id)
+                if p and re.fullmatch(r"[0-9]{8,25}", vid) and str(o.order_created_at or "")[:19] >= str(p.get("first_taken_at") or "")[:19]:
+                    out[vid] = (p, {"video_id": vid, "url": f"https://www.tiktok.com/@{p['handles'][0]}/video/{vid}"})
+        return list(out.values())
 
     def save_pull(self, pull, values):
         frappe.db.set_value(PULL_DT, pull["name"], values, update_modified=False)
 
     def add_video(self, pull, video):
-        """1 when the video is new. The same record as submit_video in koc_portal_jobs (CRM): the campaign row is not touched."""
+        """1 when the video is new. The same record as submit_video in koc_portal_jobs (CRM): the campaign row is not touched.
+        With a deal the CRM marks it as waiting for Ops; a CRM that cannot do that yet does not get it."""
         if frappe.db.exists(VIDEO_DT, {"tiktok_content_id": video["video_id"]}):
             return 0
         member = frappe.db.get_value("KOC Campaign Member", {"campaign": pull["campaign"], "creator": pull["koc"]},
                                      ["name", "stage"], as_dict=True) or {}
-        if member.get("stage") in DEAL_STAGES:
+        if member.get("stage") in DEAL_STAGES and not frappe.get_meta(VIDEO_DT).has_field("deal_status"):
             return 0
         frappe.get_doc({
             "doctype": VIDEO_DT, "campaign": pull["campaign"], "campaign_member": member.get("name"),
@@ -624,7 +650,7 @@ def performance():
 
 
 def showcase():
-    """Every hour, only while the default SHOWCASE_KEY is "1"."""
+    """Every morning, only while the default SHOWCASE_KEY is "1". The later starts read what the first could not: a link is read once a day."""
     if frappe.db.get_default(SHOWCASE_KEY) == "1":
         _enqueue("run_showcase")
 
