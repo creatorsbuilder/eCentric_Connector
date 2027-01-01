@@ -480,8 +480,9 @@ class PerformanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tap.product_performance(None, "CIPH", CID, "../x")
 
-    def walk(self, answers, clock=lambda: 0):
-        saved, rows = {}, [{"name": f"P{i}", "programme": CID, "tiktok_product_id": str(i)} for i in range(len(answers))]
+    def walk(self, answers, clock=lambda: 0, before=None):
+        saved, rows = {}, [{"name": f"P{i}", "programme": CID, "tiktok_product_id": str(i), "tap_creators": (before or {}).get(f"P{i}")}
+                           for i in range(len(answers))]
         store = types.SimpleNamespace(performance_rows=lambda: rows, commit=lambda: None,
                                       save_performance=lambda name, got, now: saved.update({name: got["videos"]}))
 
@@ -494,13 +495,38 @@ class PerformanceTests(unittest.TestCase):
             return T.sync_performance(None, "CIPH", store, 10, "now", clock), saved
 
     def test_nightly_walk_keeps_going_and_never_stores_half_a_list(self):
-        good = {"truncated": False, "videos": 4}
-        out, saved = self.walk([good, TikTokApiError(1, "x"), {"truncated": True, "videos": 1}, good])
+        good = {"truncated": False, "videos": 4, "creators": 2}
+        out, saved = self.walk([good, TikTokApiError(1, "x"), {"truncated": True, "videos": 1, "creators": 1}, good])
         self.assertEqual((out["read"], out["errors"], saved), (3, 1, {"P0": 4, "P3": 4}))
         out, saved = self.walk([TikTokApiError(1, "x")] * 8)
         self.assertEqual((out["errors"], out["left"], saved), (5, 3, {}))
         times = iter([0, 11])
         self.assertEqual(self.walk([good, good], lambda: next(times))[0]["left"], 1)
+        none = {"truncated": False, "videos": 0, "creators": 0}  # what TikTok answers for a product it does not know
+        self.assertEqual(self.walk([none, none], before={"P0": 3})[1], {"P1": 0})
+
+    def test_every_product_of_a_running_campaign_is_read_once_a_night(self):
+        tables = {
+            T.CAMPAIGN_DT: [{"name": "RUN", "status": "Running", T.TAP_FIELD: "77"}, {"name": "OWN", "status": "Running", T.TAP_FIELD: None},
+                            {"name": "WAIT", "status": "Submitted to Ops", T.TAP_FIELD: "78"}],
+            T.PRODUCT_DT: [{"name": n, "campaign": c, "tiktok_product_id": p, T.FROM_FIELD: own, "tap_creators": 0, "tap_performance_at": at}
+                           for n, c, p, own, at in (("old", "RUN", "1", None, "2026-12-30 00:10:00"), ("new", "RUN", "2", "", None),
+                                                    ("tonight", "RUN", "3", None, "2027-01-01 00:10:00"), ("noid", "RUN", None, None, None),
+                                                    ("picked", "OWN", "4", "79", "2026-12-31 00:10:00"), ("nowhere", "OWN", "5", None, None),
+                                                    ("waits", "WAIT", "6", None, None))]}
+
+        class Row(dict):
+            __getattr__ = dict.get
+
+        def get_all(doctype, filters, fields, limit_page_length):
+            hit = {"is": lambda v, w: bool(v), "in": lambda v, w: v in w, "=": lambda v, w: v == w}
+            tests = [(k, *(w if isinstance(w, list) else ("=", w))) for k, w in filters.items()]
+            return [Row({f: r[f] for f in fields}) for r in tables[doctype] if all(hit[op](r[k], w) for k, op, w in tests)]
+        fake = types.SimpleNamespace(get_all=get_all, get_meta=lambda d: types.SimpleNamespace(has_field=lambda f: True),
+                                     utils=types.SimpleNamespace(add_to_date=lambda d, hours: dt.datetime(2026, 12, 31, 13)))
+        with mock.patch.object(T, "frappe", fake):
+            rows = T.TapStore().performance_rows()
+        self.assertEqual([(r["name"], r["programme"]) for r in rows], [("new", "77"), ("old", "77"), ("picked", "79")])
 
 
 class WithdrawnTests(unittest.TestCase):

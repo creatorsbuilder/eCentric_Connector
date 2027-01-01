@@ -39,7 +39,7 @@ MAX_PAGES = 200  # of 50 orders, per window
 POLL_BUDGET = 8 * 60
 RESCAN_BUDGET = 20 * 60
 RECENT_BUDGET = 15 * 60  # part of RESCAN_BUDGET: the older days always get the rest
-PERFORMANCE_BUDGET = 20 * 60
+PERFORMANCE_BUDGET = 20 * 60  # about 2,000 products at half a second each; the later runs of a night take the rest
 GATEWAY_ROLE = "KOC Portal Gateway"
 MAX_LINKS = 20  # per request: one TikTok call each
 PRODUCT_PAGES = 100  # pages of one programme's products
@@ -290,7 +290,7 @@ def sync_programmes(client, cipher, store, now_str):
 
 
 def sync_performance(client, cipher, store, deadline, now_str, clock=time.monotonic):
-    """Samples sent, videos and LIVEs of the products with a link, oldest reading first."""
+    """Samples sent, videos and LIVEs of the products of running campaigns, oldest reading first."""
     stats = {"read": 0, "left": 0, "errors": 0}
     rows = store.performance_rows()
     for i, r in enumerate(rows):
@@ -306,7 +306,8 @@ def sync_performance(client, cipher, store, deadline, now_str, clock=time.monoto
                 stats["left"] = len(rows) - i - 1
                 break
             continue
-        if not got["truncated"]:  # half a list would make the numbers fall
+        gone = not got["creators"] and r.get("tap_creators")  # an unknown product answers with zeros, not with an error
+        if not got["truncated"] and not gone:  # half a list would make the numbers fall
             store.save_performance(r["name"], got, now_str)
         stats["read"] += 1
         store.commit()
@@ -390,12 +391,14 @@ class TapStore(sync.FrappeStore):
         if not meta.has_field("tap_performance_at"):
             return []
         camps = {c.name: str(c.get(TAP_FIELD) or "") for c in frappe.get_all(
-            CAMPAIGN_DT, filters={"status": ["not in", DONE_STATUSES]}, fields=["name", TAP_FIELD], limit_page_length=0)}
-        rows = frappe.get_all(PRODUCT_DT, filters={"promotion_url": ["is", "set"]},
-                              fields=["name", "campaign", "tiktok_product_id", "tap_performance_at"]
+            CAMPAIGN_DT, filters={"status": "Running"}, fields=["name", TAP_FIELD], limit_page_length=0)}
+        rows = frappe.get_all(PRODUCT_DT, filters={"campaign": ["in", list(camps)], "tiktok_product_id": ["is", "set"]},
+                              fields=["name", "campaign", "tiktok_product_id", "tap_creators", "tap_performance_at"]
                               + ([FROM_FIELD] if meta.has_field(FROM_FIELD) else []), limit_page_length=0)
-        rows = [dict(r, programme=str(r.get(FROM_FIELD) or camps.get(r.campaign) or "")) for r in rows if r.campaign in camps]
-        return sorted((r for r in rows if r["programme"]), key=lambda r: str(r["tap_performance_at"] or ""))
+        rows = [dict(r, programme=str(r.get(FROM_FIELD) or camps[r.campaign])) for r in rows]
+        tonight = str(frappe.utils.add_to_date(None, hours=-12))  # read by an earlier run of this night
+        return sorted((r for r in rows if r["programme"] and str(r["tap_performance_at"] or "") < tonight),
+                      key=lambda r: str(r["tap_performance_at"] or ""))
 
     def save_performance(self, name, got, now_str):
         frappe.db.set_value(PRODUCT_DT, name, {
@@ -505,7 +508,7 @@ def rescan():
 
 
 def performance():
-    """Every night, only while the default PERFORMANCE_KEY is "1"."""
+    """Three times a night, only while the default PERFORMANCE_KEY is "1"."""
     if frappe.db.get_default(PERFORMANCE_KEY) == "1":
         _enqueue("run_performance")
 
@@ -533,7 +536,7 @@ def run_rescan():
 
 
 def run_performance():
-    """Samples, videos and LIVEs per product. Runs after the rescan: both hold the same lock."""
+    """Samples, videos and LIVEs per product. Not at the minute of poll or rescan: all hold the same lock."""
     def work(client, cipher, store, report):
         report["performance"] = sync_performance(client, cipher, store, time.monotonic() + PERFORMANCE_BUDGET, _now_str())
     return _run(work, PERFORMANCE_RUN_KEY)
