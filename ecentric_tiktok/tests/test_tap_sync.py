@@ -536,7 +536,7 @@ class ShowcaseTests(unittest.TestCase):
     def row(self, nick="Mai.An", videos=0, lives=0):
         return {"video_count": videos, "room_count": lives, "affiliate_product_id": "55", "creator": {"user_name": nick, "creator_open_id": "openid_-1"}}
 
-    def run_sync(self, rows, content=(), pulls=None, more="", clock=lambda: 0):
+    def run_sync(self, rows, content=(), pulls=None, more="", clock=lambda: 0, sold=()):
         calls, saved, added = [], {}, []
         pulls = pulls or [{"name": "L1", "programme": CID, "tiktok_product_id": PID, "handles": ["mai.an"], "showcase_seen_at": None,
                            "tiktok_videos": 0}]
@@ -552,7 +552,7 @@ class ShowcaseTests(unittest.TestCase):
                 if isinstance(content, Exception):
                     raise content
                 return {"creator_content_statistics": list(content)}
-        store = types.SimpleNamespace(showcase_pulls=lambda: pulls, commit=lambda: None, save_pull=lambda p, v: saved.update({p["name"]: v}),
+        store = types.SimpleNamespace(showcase_pulls=lambda now: pulls, order_videos=lambda every: list(sold), commit=lambda: None, save_pull=lambda p, v: saved.update({p["name"]: v}),
                                       add_video=lambda p, v: added.append(v) or 1)
         return T.sync_showcase(Client(), "CIPH", store, 10, "now", clock), saved, added, calls
 
@@ -587,7 +587,22 @@ class ShowcaseTests(unittest.TestCase):
         out, saved, _, _ = self.run_sync(TikTokApiError(1, "x"), pulls=pulls)
         self.assertEqual((out["errors"], out["left"], saved), (5, 3, {}))
 
-    def store(self, tables, exists=False, member=None):
+    def test_a_video_only_the_orders_know_is_stored_too(self):
+        out, _, added, _ = self.run_sync([self.row()], sold=[({"name": "L1"}, {"video_id": "1", "url": "u"})])
+        self.assertEqual((out["new_videos"], out["new_videos_from_orders"], added), (0, 1, [{"video_id": "1", "url": "u"}]))
+
+    def test_videos_of_the_orders(self):
+        pull = {"tiktok_product_id": PID, "programme": CID, "handles": ["mai.an"], "profiles": ["TEMP-1", "K1"], "first_taken_at": "2027-01-01 08:00:00"}
+        good = {"creator": "TEMP-1", "tiktok_product_id": PID, "tap_campaign_id": CID, "content_id": "7412345678901234567",
+                "order_created_at": "2027-01-02 09:00:00"}
+        site, _ = self.store({T.sync.ORDER_DT: [good, good, dict(good, content_id="7412345678901234568", order_created_at="2026-12-31 09:00:00"),
+                                           dict(good, content_id="7412345678901234569", tiktok_product_id="9"),
+                                           dict(good, content_id="7412345678901234570", tap_campaign_id="9"), dict(good, content_id="x")]})
+        with mock.patch.object(T, "frappe", site):
+            self.assertEqual(T.TapStore().order_videos([pull]), [(pull, {"video_id": "7412345678901234567", "url": self.URL})])
+            self.assertEqual(T.TapStore().order_videos([]), [])
+
+    def store(self, tables, exists=False, member=None, waits=True):
         made = []
 
         def get_all(doctype, filters=None, fields=None, pluck=None, limit_page_length=0):
@@ -599,7 +614,7 @@ class ShowcaseTests(unittest.TestCase):
         def get_doc(values):
             return types.SimpleNamespace(insert=lambda **k: made.append(values))
         site = types.SimpleNamespace(
-            get_all=get_all, get_doc=get_doc, get_meta=lambda d: types.SimpleNamespace(has_field=lambda f: True),
+            get_all=get_all, get_doc=get_doc, get_meta=lambda d: types.SimpleNamespace(has_field=lambda f: waits),
             db=types.SimpleNamespace(exists=lambda *a: exists, get_value=lambda *a, **k: member))
         return site, made
 
@@ -607,18 +622,18 @@ class ShowcaseTests(unittest.TestCase):
         pull = {"creator": "TEMP-1", "campaign": "C1", "campaign_product": "P", "tiktok_product_id": PID, "tap_program_id": CID}
         site, _ = self.store({T.CAMPAIGN_DT: [{"name": "C1"}], "KOC Creator": [
             {"name": "TEMP-1", "handle": "@Old", "merged_into_creator": "K1"}, {"name": "K1", "handle_norm": "mai.an"}],
-            T.PULL_DT: [dict(pull, name="late", tiktok_checked_at="2027-01-01"), dict(pull, name="new"), dict(pull, name="shut", campaign="C2"),
+            T.PULL_DT: [dict(pull, name="late", tiktok_checked_at="2027-01-01 06:30:09"), dict(pull, name="today", tiktok_checked_at="2027-01-02 06:30:09"), dict(pull, name="new"), dict(pull, name="shut", campaign="C2"),
                         dict(pull, name="ghost", creator="gone")]})
         with mock.patch.object(T, "frappe", site):
-            got = T.TapStore().showcase_pulls()
+            got = T.TapStore().showcase_pulls("2027-01-02 07:30:00")
         self.assertEqual([(r["name"], r["koc"], r["handles"]) for r in got], [(n, "K1", ["mai.an", "old"]) for n in ("new", "late")])
 
-    def test_a_video_is_added_once_and_not_for_a_deal(self):
+    def test_a_video_is_added_once_and_for_a_deal_only_when_it_can_wait(self):
         pull = {"campaign": "C1", "campaign_product": "P", "koc": "K1", "handles": ["mai.an"]}
         video = {"video_id": "7412345678901234567", "url": self.URL}
-        for exists, member, want in ((False, None, 1), (False, {"name": "M", "stage": "Shortlisted"}, 1), (True, None, 0),
-                                     (False, {"name": "M", "stage": "Agreed"}, 0)):
-            site, made = self.store({}, exists, member)
+        for exists, member, waits, want in ((False, None, True, 1), (False, {"name": "M", "stage": "Shortlisted"}, False, 1), (True, None, True, 0),
+                                            (False, {"name": "M", "stage": "Agreed"}, True, 1), (False, {"name": "M", "stage": "Agreed"}, False, 0)):
+            site, made = self.store({}, exists, member, waits)
             with mock.patch.object(T, "frappe", site):
                 self.assertEqual((T.TapStore().add_video(pull, video), len(made)), (want, want))
             if made:
