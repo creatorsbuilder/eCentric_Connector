@@ -448,6 +448,13 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(calls[0][0:2], ("GET", f"/affiliate_partner/202508/campaigns/{CID}/products/{PID}/performance"))
         self.assertEqual(calls[0][2]["category_asset_cipher"], "CIPH")  # TikTok refuses the call without it (36009025)
 
+    def test_only_the_asked_nicks_are_named(self):
+        rows = [{"video_count": 2, "free_sample_status": "SHIPPED", "creator": {"user_name": "Mai.An"}},
+                {"creator": {"user_name": "secret.nick"}}]
+        got = self.read([self.page(rows)], what=lambda *a, **k: tap.product_performance(*a, handles=["@mai.an", "gone", ""], **k))[0]
+        self.assertEqual(got["found"], {"mai.an": {"videos": 2, "lives": 0, "sample_status": "SHIPPED"}})
+        self.assertNotIn("secret.nick", json.dumps(got))
+
     def test_only_waiting_requests_with_a_nick_are_listed(self):
         def row(state, nick="@Mai.An "):
             return {"free_sample_status": state, "commission": "1500", "creator": {"user_name": nick, "nick_name": "Mai", "follower_num": 9}}

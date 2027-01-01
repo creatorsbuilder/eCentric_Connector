@@ -218,17 +218,29 @@ def sample_requests(client, cipher, campaign_id, product_id, max_pages=20):
             "truncated": bool(pages and pages[-1].get("next_page_token"))}
 
 
-def product_performance(client, cipher, campaign_id, product_id, max_pages=40):
+def _nick(value):
+    return str(value or "").strip().lstrip("@").lower()
+
+
+def product_performance(client, cipher, campaign_id, product_id, max_pages=40, handles=()):
     """Totals since the programme started, over the creators who added one product: samples, videos, LIVE rooms.
 
     TikTok takes no dates here. `truncated`: more creators than max_pages, so the totals are too low.
+    `handles`: nicks to look up; `found` holds those of them that added the product, and no other creator is named.
     """
     pages, rows = _creator_pages(client, cipher, campaign_id, product_id, max_pages)
     states = {}
     for r in rows:
         state = _sample_state(r)
         states[state] = states.get(state, 0) + 1
-    return {"creators": len(rows), "samples_sent": sum(states.get(s, 0) for s in SAMPLE_SENT),
+    wanted = {_nick(h) for h in handles} - {""}
+    found = {}
+    for r in rows:
+        nick = _nick((r.get("creator") or {}).get("user_name"))
+        if nick in wanted:
+            found[nick] = {"videos": int(r.get("video_count") or 0), "lives": int(r.get("room_count") or 0),
+                           "sample_status": _sample_state(r)}
+    return {"found": found, "creators": len(rows), "samples_sent": sum(states.get(s, 0) for s in SAMPLE_SENT),
             "videos": sum(int(r.get("video_count") or 0) for r in rows),
             "lives": sum(int(r.get("room_count") or 0) for r in rows),
             "sample_status": states, "total_creators": int((pages[0] if pages else {}).get("total_creator_count") or 0),

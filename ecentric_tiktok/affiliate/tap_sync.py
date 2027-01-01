@@ -51,6 +51,7 @@ INELIGIBLE_PROBE_KEY = "ecentric_tiktok_ineligible_probe"
 LAST_RUN_KEY = "ecentric_tiktok_tap_last_run"
 LOCK_KEY = "ecentric_tiktok:tap_sync"
 MAX_SAMPLE_PRODUCTS = 20  # per call of sample_requests
+MAX_HANDLES = 50  # nicks looked up per call of product_performance
 SAMPLE_BUDGET = 40  # seconds, well under the web request limit
 PERFORMANCE_KEY = "ecentric_tiktok_tap_performance"  # "1" = read samples, videos and LIVEs every night
 PERFORMANCE_RUN_KEY = "ecentric_tiktok_tap_performance_last_run"
@@ -623,12 +624,16 @@ def programme_products(programme_id, page_token=""):
 
 
 @_post
-def product_performance(programme_id, product_id):
-    """Samples, videos and LIVEs of one product as TikTok reports them now, without names. Stores nothing: compare it with
-    Partner Center before PERFORMANCE_KEY is turned on."""
+def product_performance(programme_id, product_id, handles=""):
+    """Samples, videos and LIVEs of one product as TikTok reports them now. Stores nothing: compare it with Partner Center
+    before PERFORMANCE_KEY is turned on. `handles` (nicks separated by commas, at most MAX_HANDLES) also tells which of them
+    added the product; no other creator is named."""
+    nicks = [h for h in str(handles or "").split(",") if h.strip()]
+    if len(nicks) > MAX_HANDLES:
+        frappe.throw(frappe._("Look up at most {0} nicks at a time.").format(MAX_HANDLES))
     client, cipher = _manager_read(programme_id, product_id)
     try:
-        return tap.product_performance(client, cipher, programme_id, product_id)
+        return tap.product_performance(client, cipher, programme_id, product_id, handles=nicks)
     except (TikTokApiError, tap.PartnerTokenRequired) as exc:
         frappe.throw(str(exc))
 
