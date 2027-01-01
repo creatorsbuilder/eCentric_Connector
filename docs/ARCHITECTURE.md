@@ -510,7 +510,7 @@ Nguồn: `ecentric_tiktok/hooks.py`. Giờ theo múi giờ site.
 | `30 3 * * *` | `affiliate.sync.poll_deep` | Quét lại 60 ngày |
 | `15,45 * * * *` | `affiliate.tap_sync.poll` | Đơn TAP mới (bỏ qua khi chưa nối TAP) |
 | `50 4 * * *` | `affiliate.tap_sync.rescan` | Sản phẩm của mọi chương trình TAP đang mở (ghi vào chiến dịch gắn với chương trình, sản phẩm được chọn qua `tap_campaign_id`, và `KOC Product` khi tên shop khớp đúng một `TikTok Shop`), rồi quét lại đơn TAP: 14 ngày gần nhất, rồi ngày 15-60 bằng thời gian còn lại |
-| `45 5 * * *` | `affiliate.tap_sync.performance` | Mẫu đã gửi, video, LIVE theo sản phẩm có link. Tắt cho tới khi default `ecentric_tiktok_tap_performance` là `1`; trước đó so `product_performance` với Partner Center |
+| `0 0,1,2 * * *` | `affiliate.tap_sync.performance` | Mẫu đã gửi, video, LIVE của mọi sản phẩm trong chiến dịch Running, mỗi sản phẩm một lần mỗi đêm. Tắt cho tới khi default `ecentric_tiktok_tap_performance` là `1`; trước đó so `product_performance` với Partner Center |
 | `30 * * * *` | `affiliate.tap_sync.showcase` | KOC đã lấy link: món đã vào trưng bày chưa, số video và LIVE; video mới tự thành KOC Tracked Video (trừ KOC đang có deal). Tắt cho tới khi default `ecentric_tiktok_showcase` là `1`; trước đó so `creator_videos` với TikTok |
 | `0 4 * * *` | `audiences.tasks.refresh_segment_counts` | Đếm lại số KOC mỗi nhóm |
 | `0 4 * * *` | `koc_ops.region_aggregator.sync_creator_region_metrics` | Doanh số theo tỉnh |
