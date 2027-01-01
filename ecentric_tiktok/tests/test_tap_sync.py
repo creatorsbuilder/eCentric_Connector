@@ -503,6 +503,102 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(self.walk([good, good], lambda: next(times))[0]["left"], 1)
 
 
+class ShowcaseTests(unittest.TestCase):
+    """Links KOCs took: in the showcase or not, and the videos without the KOC handing them in."""
+    URL = "https://www.tiktok.com/@mai.an/video/7412345678901234567"
+
+    def row(self, nick="Mai.An", videos=0, lives=0):
+        return {"video_count": videos, "room_count": lives, "affiliate_product_id": "55", "creator": {"user_name": nick, "creator_open_id": "openid_-1"}}
+
+    def run_sync(self, rows, content=(), pulls=None, more="", clock=lambda: 0):
+        calls, saved, added = [], {}, []
+        pulls = pulls or [{"name": "L1", "programme": CID, "tiktok_product_id": PID, "handles": ["mai.an"], "showcase_seen_at": None,
+                           "tiktok_videos": 0}]
+
+        class Client:
+            def paginate(self, method, path, query=None, body=None, max_pages=50):
+                if isinstance(rows, Exception):
+                    raise rows
+                return iter([{"promotion_creators": rows, "next_page_token": more}])
+
+            def request(self, method, path, query=None, body=None):
+                calls.append((method, path, query))
+                if isinstance(content, Exception):
+                    raise content
+                return {"creator_content_statistics": list(content)}
+        store = types.SimpleNamespace(showcase_pulls=lambda: pulls, commit=lambda: None, save_pull=lambda p, v: saved.update({p["name"]: v}),
+                                      add_video=lambda p, v: added.append(v) or 1)
+        return T.sync_showcase(Client(), "CIPH", store, 10, "now", clock), saved, added, calls
+
+    def test_in_the_showcase_without_a_video_asks_no_more(self):
+        out, saved, added, calls = self.run_sync([self.row(lives=2), self.row("other")])
+        self.assertEqual(saved["L1"], {"in_showcase": 1, "tiktok_checked_at": "now", "tiktok_lives": 2, "showcase_seen_at": "now"})
+        self.assertEqual((out["in_showcase"], added, calls), (1, [], []))
+
+    def test_a_new_video_is_stored_by_itself(self):
+        out, saved, added, calls = self.run_sync([self.row(videos=1)], [{"content_type": "VIDEO", "source_url": self.URL + "?q=x&t=1"}])
+        self.assertEqual(added, [{"video_id": "7412345678901234567", "url": self.URL}])
+        self.assertEqual((saved["L1"]["tiktok_videos"], out["new_videos"]), (1, 1))
+        self.assertEqual(calls, [("GET", f"/affiliate_partner/202508/campaigns/{CID}/products/{PID}/creator/openid_-1/content/statistics",
+                                  {"category_asset_cipher": "CIPH", "affiliate_product_id": "55", "content_type": "VIDEO"})])
+
+    def test_the_count_waits_until_the_videos_are_read(self):
+        for content in (TikTokApiError(1, "x"), []):  # refused, or not listed yet
+            out, saved, added, _ = self.run_sync([self.row(videos=1)], content)
+            self.assertNotIn("tiktok_videos", saved["L1"])
+            self.assertEqual((saved["L1"]["in_showcase"], added), (1, []))
+        out, saved, _, _ = self.run_sync([self.row(videos=1)], [{"source_url": "https://vt.tiktok.com/abc"}])
+        self.assertEqual((saved["L1"]["tiktok_videos"], out["unread_videos"]), (1, 1))
+
+    def test_a_missing_nick_is_out_only_when_the_list_is_whole(self):
+        self.assertEqual(self.run_sync([self.row("other")])[1], {"L1": {"in_showcase": 0, "tiktok_checked_at": "now"}})
+        self.assertEqual(self.run_sync([self.row("other")], more="t")[1], {})
+
+    def test_no_time_and_errors(self):
+        self.assertEqual(self.run_sync([self.row()], clock=lambda: 11)[0]["left"], 1)
+        pulls = [{"name": str(i), "programme": CID, "tiktok_product_id": str(i), "handles": ["a"], "showcase_seen_at": None, "tiktok_videos": 0}
+                 for i in range(8)]
+        out, saved, _, _ = self.run_sync(TikTokApiError(1, "x"), pulls=pulls)
+        self.assertEqual((out["errors"], out["left"], saved), (5, 3, {}))
+
+    def store(self, tables, exists=False, member=None):
+        made = []
+
+        def get_all(doctype, filters=None, fields=None, pluck=None, limit_page_length=0):
+            rows = [Row(r) for r in tables[doctype]]
+            if doctype == "KOC Creator":
+                rows = [r for r in rows if r.name in filters["name"][1]]
+            return [r[pluck] for r in rows] if pluck else rows
+
+        def get_doc(values):
+            return types.SimpleNamespace(insert=lambda **k: made.append(values))
+        site = types.SimpleNamespace(
+            get_all=get_all, get_doc=get_doc, get_meta=lambda d: types.SimpleNamespace(has_field=lambda f: True),
+            db=types.SimpleNamespace(exists=lambda *a: exists, get_value=lambda *a, **k: member))
+        return site, made
+
+    def test_pulls_of_a_merged_profile_and_of_a_closed_campaign(self):
+        pull = {"creator": "TEMP-1", "campaign": "C1", "campaign_product": "P", "tiktok_product_id": PID, "tap_program_id": CID}
+        site, _ = self.store({T.CAMPAIGN_DT: [{"name": "C1"}], "KOC Creator": [
+            {"name": "TEMP-1", "handle": "@Old", "merged_into_creator": "K1"}, {"name": "K1", "handle_norm": "mai.an"}],
+            T.PULL_DT: [dict(pull, name="late", tiktok_checked_at="2027-01-01"), dict(pull, name="new"), dict(pull, name="shut", campaign="C2"),
+                        dict(pull, name="ghost", creator="gone")]})
+        with mock.patch.object(T, "frappe", site):
+            got = T.TapStore().showcase_pulls()
+        self.assertEqual([(r["name"], r["koc"], r["handles"]) for r in got], [(n, "K1", ["mai.an", "old"]) for n in ("new", "late")])
+
+    def test_a_video_is_added_once_and_not_for_a_deal(self):
+        pull = {"campaign": "C1", "campaign_product": "P", "koc": "K1", "handles": ["mai.an"]}
+        video = {"video_id": "7412345678901234567", "url": self.URL}
+        for exists, member, want in ((False, None, 1), (False, {"name": "M", "stage": "Shortlisted"}, 1), (True, None, 0),
+                                     (False, {"name": "M", "stage": "Agreed"}, 0)):
+            site, made = self.store({}, exists, member)
+            with mock.patch.object(T, "frappe", site):
+                self.assertEqual((T.TapStore().add_video(pull, video), len(made)), (want, want))
+            if made:
+                self.assertEqual((made[0]["creator"], made[0]["ingestion_source"]), ("K1", "TikTok API"))
+
+
 class WithdrawnTests(unittest.TestCase):
     """A product the programme no longer lists gets stock 0; a failed, empty or cut-off list changes nothing."""
 
