@@ -290,7 +290,11 @@ def creator_videos(client, cipher, campaign_id, product_id, open_id, affiliate_p
 
 def normalize_order(o):
     settle = (o.get("settle_status") or "").upper()
-    void = settle == "INELIGIBLE" or str(o.get("fully_return") or "").lower() == "yes"
+    returned = str(o.get("fully_return") or "").lower() == "yes"
+    if settle == "INELIGIBLE" and not returned and _money(o.get("actual_commission_base")) > 0 and any(
+            _money(o.get(f"actual_creator_{k}_commission")) > 0 for k in ("standard", "shop_ads", "tap_bonus")):
+        settle = "SETTLED"  # no partner commission, but TikTok paid the KOC: a completed sale. The estimated_* fields alone prove nothing
+    void = settle == "INELIGIBLE" or returned
     actual = settle == "SETTLED"
     pre = "actual" if actual else "estimated"
     return {
