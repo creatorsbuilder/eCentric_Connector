@@ -228,6 +228,17 @@ class RescanTests(unittest.TestCase):
         self.assertEqual(len(starts), 60 * 4)
         self.assertTrue(out["recent"]["done"] and out["older"]["done"])
 
+    def test_a_cursor_put_before_the_60_days_is_walked_forward(self):
+        c, t = client({(ORD, None): (200, "orders_p2.json")})
+        store = Store()
+        store.get_cursor = store.cursors.get
+        start = NOW - T.LOOKBACK - dt.timedelta(days=8)
+        store.cursors[T.RESCAN_KEY] = start
+        out = T.rescan_orders(c, "CIPH", store, NOW, clock=lambda: 0)
+        self.assertEqual(t.calls[14 * 4]["body"]["create_time_ge"], int(start.timestamp()))
+        self.assertEqual(len(t.calls), 68 * 4)
+        self.assertTrue(out["older"]["done"])
+
     def test_a_slow_recent_pass_still_leaves_time_for_older_days(self):
         ticks = iter([0, 0, T.RECENT_BUDGET, T.RECENT_BUDGET, T.RESCAN_BUDGET])
         out, starts = self.rescan(lambda: next(ticks))

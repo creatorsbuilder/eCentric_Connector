@@ -168,7 +168,10 @@ def rescan_orders(client, cipher, store, now, tz=sync.DEFAULT_TZ, clock=time.mon
     older_end = now - RECENT
     recent = sync_orders(client, cipher, store, rescan_start(store.get_cursor(RECENT_KEY), now, RECENT), now,
                          RECENT_KEY, started + RECENT_BUDGET, tz, clock)
-    older_start = rescan_start(store.get_cursor(RESCAN_KEY), older_end, LOOKBACK - RECENT)
+    stored = store.get_cursor(RESCAN_KEY)
+    older_start = rescan_start(stored, older_end, LOOKBACK - RECENT)
+    if stored and stored < older_start:  # put before the 60 days by hand (a backfill): walk forward from there
+        older_start = stored
     older = sync_orders(client, cipher, store, older_start, older_end, RESCAN_KEY, started + RESCAN_BUDGET, tz, clock,
                         now=now)
     return {"recent": recent, "older": older}
