@@ -136,16 +136,19 @@ class TapTests(unittest.TestCase):
         self.assertEqual(t.calls[0]["body"], {"create_time_ge": 1765000000, "create_time_lt": 1766800000})
         self.assertEqual(t.calls[0]["query"]["page_size"], str(tap.PAGE_SIZE))
 
-    def test_ineligible_order_keeps_what_tiktok_paid_the_koc(self):
+    def test_ineligible_order_on_which_tiktok_paid_the_koc_is_settled(self):
         m = lambda v: {"amount": str(v), "currency": "VND"}
         base = {"id": "1", "sku_id": "2", "settle_status": "INELIGIBLE", "fully_return": "No", "quantity": 1, "price": m(100000),
                 "estimated_commission_base": m(100000), "estimated_creator_standard_commission": m(9000),
                 "estimated_partner_standard_commission": m(1000)}
-        got = lambda **kw: tuple(tap.normalize_order(dict(base, **kw))[k] for k in ("creator_commission", "partner_commission", "commission_base"))
-        self.assertEqual(got(), (0.0, 0.0, 0.0))  # estimated only: never paid
-        self.assertEqual(got(actual_commission_base=m(90000), actual_creator_standard_commission=m(8100)), (8100.0, 0.0, 0.0))
-        self.assertEqual(got(actual_commission_base=m(90000), actual_creator_shop_ads_commission=m(5000)), (5000.0, 0.0, 0.0))
-        self.assertEqual(got(fully_return="Yes", actual_creator_standard_commission=m(8100)), (0.0, 0.0, 0.0))
+        keys = ("settle_status", "creator_commission", "partner_commission", "commission_base")
+        got = lambda **kw: tuple(tap.normalize_order(dict(base, **kw))[k] for k in keys)
+        none = ("INELIGIBLE", 0.0, 0.0, 0.0)
+        self.assertEqual(got(), none)  # estimated only: never paid
+        self.assertEqual(got(actual_commission_base=m(90000)), none)
+        self.assertEqual(got(actual_commission_base=m(90000), actual_creator_standard_commission=m(8100)), ("SETTLED", 8100.0, 0.0, 90000.0))
+        self.assertEqual(got(actual_commission_base=m(90000), actual_creator_shop_ads_commission=m(5000)), ("SETTLED", 5000.0, 0.0, 90000.0))
+        self.assertEqual(got(fully_return="Yes", actual_commission_base=m(90000), actual_creator_standard_commission=m(8100)), none)
 
     def test_input_validation(self):
         c, t = client({})
