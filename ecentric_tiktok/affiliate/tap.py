@@ -290,9 +290,12 @@ def creator_videos(client, cipher, campaign_id, product_id, open_id, affiliate_p
 
 def normalize_order(o):
     settle = (o.get("settle_status") or "").upper()
-    void = settle == "INELIGIBLE" or str(o.get("fully_return") or "").lower() == "yes"
+    returned = str(o.get("fully_return") or "").lower() == "yes"
+    void = settle == "INELIGIBLE" or returned
     actual = settle == "SETTLED"
-    pre = "actual" if actual else "estimated"
+    # INELIGIBLE = no partner commission. TikTok still pays the KOC on some of these orders and then fills the actual_* fields;
+    # the estimated_* ones were never paid.
+    pre = "actual" if actual or settle == "INELIGIBLE" else "estimated"
     return {
         "name": f"TAPORD-{o.get('id')}-{o.get('sku_id')}",  # idempotency key, one row per order SKU
         "order_id": str(o.get("id")),
@@ -309,7 +312,7 @@ def normalize_order(o):
         "commission_base": 0.0 if void else _money(o.get(f"{pre}_commission_base")),
         "partner_commission": 0.0 if void else _money(o.get(f"{pre}_partner_standard_commission"))
         + _money(o.get(f"{pre}_partner_shop_ads_commission")) + _money(o.get(f"{pre}_partner_tap_bonus_commission")),
-        "creator_commission": 0.0 if void else _money(o.get(f"{pre}_creator_standard_commission"))
+        "creator_commission": 0.0 if returned else _money(o.get(f"{pre}_creator_standard_commission"))
         + _money(o.get(f"{pre}_creator_shop_ads_commission")) + _money(o.get(f"{pre}_creator_tap_bonus_commission")),
         "commission_is_actual": actual,
         "fully_returned": str(o.get("fully_return") or "").lower() == "yes",
